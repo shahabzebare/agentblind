@@ -1,0 +1,12 @@
+{
+  "name": "agentblind",
+  "owner": { "name": "Shahab Zebari" },
+  "description": "AgentBlind: secrets for AI agents without exposing them to the chat.",
+  "plugins": [
+    {
+      "name": "agentblind",
+      "source": "./",
+      "description": "Let AI agents set up API keys without seeing them."
+    }
+  ]
+}

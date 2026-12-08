@@ -1,0 +1,823 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "mcp>=1.2.0,<2",
+#   "keyring>=24",
+#   "pyperclip>=1.8",
+# ]
+# ///
+"""AgentBlind: let AI agents configure API keys without ever seeing them.
+
+Run as an MCP server (`serve`) or as a CLI for the human (`set`, `list`, ...).
+Secret values live in the OS keychain (macOS Keychain, Windows Credential
+Manager, Linux Secret Service). Tools only ever return secret *names*.
+"""
+
+import argparse
+import base64
+import getpass
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import agentblind_common as bk  # noqa: E402
+
+SERVICE = "agentblind"
+SYSTEM = platform.system()  # Darwin | Windows | Linux
+SCRIPT = Path(__file__).resolve()
+DIALOG_TIMEOUT = 300
+MAX_OUTPUT = 20000
+
+
+class AgentBlindError(Exception):
+    """An error whose message is safe to show the agent (never contains a value)."""
+
+
+def cli_hint(name: str) -> str:
+    return f'uv run --script "{SCRIPT}" set {name}'
+
+
+# ================================================================ storage
+class Store:
+    def __init__(self):
+        self._kr = None
+        self._decided = False
+        self.backend = "not checked yet"
+
+    def _keyring(self):
+        if self._decided:
+            return self._kr
+        self._decided = True
+        if os.environ.get("AGENTBLIND_STORE", "").lower() == "file":
+            self.backend = f"file {bk.vault_path()} (forced by AGENTBLIND_STORE=file)"
+            return None
+        try:
+            import keyring
+            from keyring.backends import fail
+
+            kr = keyring.get_keyring()
+            inner = getattr(kr, "backends", None)
+            if isinstance(kr, fail.Keyring) or "null" in type(kr).__module__ or inner == []:
+                raise RuntimeError("no keychain backend available")
+            keyring.get_password(SERVICE, "__agentblind_probe__")
+            self._kr = keyring
+            self.backend = f"OS keychain ({type(kr).__module__}.{type(kr).__name__})"
+        except Exception as exc:  # no Secret Service / D-Bus, etc.
+            self._kr = None
+            self.backend = (
+                f"file {bk.vault_path()} (mode 600) because no OS keychain is usable: {exc}"
+            )
+        return self._kr
+
+    def _file(self) -> dict:
+        try:
+            return json.loads(bk.vault_path().read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def get(self, name: str) -> Optional[str]:
+        kr = self._keyring()
+        if kr:
+            return kr.get_password(SERVICE, name)
+        return self._file().get(name)
+
+    def set(self, name: str, value: str) -> None:
+        kr = self._keyring()
+        if kr:
+            kr.set_password(SERVICE, name, value)
+            return
+        data = self._file()
+        data[name] = value
+        bk.ensure_home()
+        bk.write_private(bk.vault_path(), json.dumps(data))
+
+    def delete(self, name: str) -> None:
+        kr = self._keyring()
+        if kr:
+            try:
+                kr.delete_password(SERVICE, name)
+            except Exception:
+                pass
+            return
+        data = self._file()
+        if data.pop(name, None) is not None:
+            bk.write_private(bk.vault_path(), json.dumps(data))
+
+
+STORE = Store()
+
+
+def validate_name(name: str) -> str:
+    if not isinstance(name, str) or not bk.NAME_RE.match(name):
+        raise AgentBlindError(
+            f"Invalid secret name {name!r}. Use letters, digits, '_', '.', '-' "
+            "and start with a letter, e.g. OPENAI_API_KEY."
+        )
+    return name
+
+
+def store_secret(name: str, value: str, description: str = "") -> None:
+    validate_name(name)
+    value = value.strip()
+    if not value:
+        raise AgentBlindError("Empty value: nothing was stored.")
+    STORE.set(name, value)
+    data = bk.load_index()
+    now = time.strftime("%Y-%m-%d %H:%M")
+    meta = data["secrets"].get(name, {})
+    meta["description"] = description or meta.get("description", "")
+    meta.setdefault("created", now)
+    meta["updated"] = now
+    meta["fps"] = bk.fingerprints(data, value)
+    data["secrets"][name] = meta
+    bk.save_index(data)
+
+
+def require_value(name: str) -> str:
+    validate_name(name)
+    value = STORE.get(name)
+    if value is None:
+        raise AgentBlindError(
+            f"No secret named {name}. Call request_secret to ask the user for it "
+            "(list_secrets shows what exists)."
+        )
+    return value
+
+
+def delete_secret(name: str) -> bool:
+    validate_name(name)
+    data = bk.load_index()
+    existed = data["secrets"].pop(name, None) is not None or STORE.get(name) is not None
+    STORE.delete(name)
+    bk.save_index(data)
+    return existed
+
+
+def redact_known(text: str, values: dict) -> str:
+    """Redact specific secrets we hold in memory, then anything else we know of."""
+    if not text:
+        return text
+    pairs = []
+    for name, value in values.items():
+        for v in bk.variants(value):
+            pairs.append((v, name))
+    for v, name in sorted(pairs, key=lambda p: -len(p[0])):
+        text = text.replace(v, bk.placeholder(name))
+    text, _ = bk.redact(text, bk.load_index())
+    return text
+
+
+# ========================================================== hidden input
+class DialogUnavailable(Exception):
+    pass
+
+
+def _one_line(s: str, limit: int = 300) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s or "").strip()
+    return s[:limit]
+
+
+def ask_hidden(name: str, description: str) -> Optional[str]:
+    """Show a native hidden-input dialog. Returns the value, or None if cancelled."""
+    msg = f"An AI agent needs the secret {name}."
+    if description:
+        msg += f"\nPurpose: {_one_line(description)}"
+    msg += "\n\nPaste the value. It goes straight to your keychain; the agent never sees it."
+    if SYSTEM == "Darwin":
+        return _ask_mac(msg)
+    if SYSTEM == "Windows":
+        return _ask_windows(name, msg)
+    return _ask_linux(msg)
+
+
+def _applescript_str(s: str) -> str:
+    parts = ['"' + p.replace("\\", "\\\\").replace('"', '\\"') + '"' for p in s.split("\n")]
+    return " & return & ".join(parts)
+
+
+def _ask_mac(msg: str) -> Optional[str]:
+    script = f"""try
+    activate
+end try
+set r to display dialog {_applescript_str(msg)} default answer "" with hidden answer with title "AgentBlind" buttons {{"Cancel", "Save"}} default button "Save" cancel button "Cancel" giving up after {DIALOG_TIMEOUT}
+if gave up of r then error number -128
+return text returned of r
+"""
+    p = subprocess.run(
+        ["osascript", "-"], input=script, capture_output=True, text=True, timeout=DIALOG_TIMEOUT + 30
+    )
+    if p.returncode != 0:
+        if "-128" in p.stderr:
+            return None
+        raise DialogUnavailable(_one_line(p.stderr, 200))
+    return p.stdout[:-1] if p.stdout.endswith("\n") else p.stdout
+
+
+def _ask_windows(name: str, msg: str) -> Optional[str]:
+    ps = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not ps:
+        raise DialogUnavailable("powershell.exe not found")
+
+    def q(s):
+        return "'" + s.replace("'", "''") + "'"
+
+    script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+        f"try {{ $c = Get-Credential -UserName {q(name)} -Message {q(msg)} }}\n"
+        "catch { [Console]::Error.Write($_.Exception.Message); exit 4 }\n"
+        "if ($null -eq $c) { exit 3 }\n"
+        "[Console]::Out.Write($c.GetNetworkCredential().Password)\n"
+    )
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    p = subprocess.run(
+        [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        capture_output=True, text=True, encoding="utf-8", timeout=DIALOG_TIMEOUT + 30,
+    )
+    if p.returncode == 3:
+        return None
+    if p.returncode != 0:
+        raise DialogUnavailable(_one_line(p.stderr, 200) or f"exit code {p.returncode}")
+    return p.stdout
+
+
+def _ask_linux(msg: str) -> Optional[str]:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        raise DialogUnavailable("no graphical display")
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--entry", "--hide-text", "--title=AgentBlind", f"--text={msg}",
+               f"--timeout={DIALOG_TIMEOUT}"]
+    elif shutil.which("kdialog"):
+        cmd = ["kdialog", "--title", "AgentBlind", "--password", msg]
+    else:
+        raise DialogUnavailable("install zenity or kdialog for the dialog")
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=DIALOG_TIMEOUT + 30)
+    if p.returncode != 0:
+        return None
+    return p.stdout[:-1] if p.stdout.endswith("\n") else p.stdout
+
+
+# ============================================================= clipboard
+def _pyperclip():
+    try:
+        import pyperclip
+    except Exception as exc:
+        raise AgentBlindError(f"Clipboard support is unavailable: {exc}")
+    return pyperclip
+
+
+def _linux_clip_cmds():
+    """(copy_cmd, paste_cmd) for Linux. Run detached so the helper that keeps
+    serving the clipboard never holds on to the MCP server's stdio pipes."""
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return None
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        return ["wl-copy"], ["wl-paste", "-n"]
+    if shutil.which("xclip"):
+        return ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-o"]
+    if shutil.which("xsel"):
+        return ["xsel", "-b", "-i"], ["xsel", "-b", "-o"]
+    return None
+
+
+NO_CLIPBOARD = ("No clipboard available. On Linux, run inside a desktop session with xclip, "
+                "xsel or wl-clipboard installed.")
+
+
+def clip_write(text: str) -> None:
+    if SYSTEM == "Linux":
+        cmds = _linux_clip_cmds()
+        if not cmds:
+            raise AgentBlindError(NO_CLIPBOARD)
+        try:
+            p = subprocess.Popen(cmds[0], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+            p.communicate(text.encode("utf-8"), timeout=5)
+        except Exception as exc:
+            raise AgentBlindError(f"{NO_CLIPBOARD} ({exc.__class__.__name__})")
+        return
+    try:
+        _pyperclip().copy(text)
+    except AgentBlindError:
+        raise
+    except Exception as exc:
+        raise AgentBlindError(f"No clipboard available ({exc.__class__.__name__}).")
+
+
+def clip_read() -> Optional[str]:
+    if SYSTEM == "Linux":
+        cmds = _linux_clip_cmds()
+        if not cmds:
+            return None
+        try:
+            p = subprocess.run(cmds[1], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+        except Exception:
+            return None
+        return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else ""
+    try:
+        return _pyperclip().paste()
+    except Exception:
+        return None
+
+
+def clear_clipboard_later(value: str, seconds: float) -> None:
+    def _clear():
+        if clip_read() == value:
+            try:
+                clip_write("")
+            except AgentBlindError:
+                pass
+
+    t = threading.Timer(seconds, _clear)
+    t.daemon = True
+    t.start()
+
+
+def _run_quiet(cmd, script: Optional[str] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=20)
+
+
+def send_paste_keystroke(press_enter: bool) -> None:
+    if SYSTEM == "Darwin":
+        script = 'tell application "System Events" to keystroke "v" using command down\n'
+        if press_enter:
+            script += 'delay 0.15\ntell application "System Events" to key code 36\n'
+        p = _run_quiet(["osascript", "-"], script)
+        if p.returncode != 0:
+            raise AgentBlindError(
+                "macOS blocked the paste keystroke. Allow the app running the agent "
+                "(Terminal, iTerm, VS Code, Claude) in System Settings > Privacy & "
+                f"Security > Accessibility. ({_one_line(p.stderr, 120)})"
+            )
+        return
+    if SYSTEM == "Windows":
+        keys = "^v" + ("{ENTER}" if press_enter else "")
+        p = _run_quiet([
+            "powershell.exe", "-NoProfile", "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            f"[System.Windows.Forms.SendKeys]::SendWait('{keys}')",
+        ])
+        if p.returncode != 0:
+            raise AgentBlindError(f"Could not send Ctrl+V: {_one_line(p.stderr, 160)}")
+        return
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wtype"):
+        cmd = ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"] + (["-k", "Return"] if press_enter else [])
+    elif shutil.which("xdotool"):
+        cmd = ["xdotool", "key", "--clearmodifiers", "ctrl+v"] + (["Return"] if press_enter else [])
+    else:
+        raise AgentBlindError("No keystroke tool found. Install xdotool (X11) or wtype (Wayland).")
+    p = _run_quiet(cmd)
+    if p.returncode != 0:
+        raise AgentBlindError(f"Could not send Ctrl+V: {_one_line(p.stderr, 160)}")
+
+
+# ============================================================ file helpers
+def resolve_path(p: str) -> Path:
+    if not p:
+        raise AgentBlindError("A file path is required.")
+    base = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    return Path(os.path.realpath(bk.resolve(p, base)))
+
+
+def write_file(path: Path, text: str) -> None:
+    """Write text, keeping an existing file's permissions; new files get mode 600."""
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    else:
+        bk.write_private(path, text)
+
+
+def git_warning(path: Path) -> str:
+    if not shutil.which("git"):
+        return ""
+    try:
+        p = subprocess.run(["git", "-C", str(path.parent), "check-ignore", "-q", str(path)],
+                           capture_output=True, timeout=10)
+    except Exception:
+        return ""
+    if p.returncode == 1:
+        return (f"\nWARNING: {path.name} is in a git repository and is NOT gitignored. "
+                "Add it to .gitignore before committing.")
+    return ""
+
+
+_SAFE_RAW = re.compile(r"^[A-Za-z0-9_\-./:+@%,~^]+$")
+_ENV_LINE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.]*)\s*=")
+
+
+def dotenv_value(v: str) -> str:
+    if _SAFE_RAW.match(v):
+        return v
+    if "'" not in v and "\n" not in v:
+        return f"'{v}'"
+    esc = v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("\n", "\\n")
+    return f'"{esc}"'
+
+
+# ============================================================== operations
+def op_list() -> str:
+    data = bk.load_index()
+    STORE._keyring()
+    lines = [f"Storage: {STORE.backend}"]
+    if data["secrets"]:
+        lines.append(f"{len(data['secrets'])} secret(s) (values are never shown):")
+        for name in sorted(data["secrets"]):
+            meta = data["secrets"][name]
+            desc = f" - {meta['description']}" if meta.get("description") else ""
+            lines.append(f"  {name}{desc} (updated {meta.get('updated', '?')})")
+    else:
+        lines.append("No secrets stored yet. Use request_secret to ask the user for one.")
+    if data["files"]:
+        lines.append("Files holding AgentBlind secrets (inspect with view_masked, never Read/cat):")
+        lines += [f"  {f}" for f in data["files"]]
+    lines.append("Template placeholder syntax: {{agentblind:NAME}}")
+    return "\n".join(lines)
+
+
+def op_request(name: str, description: str = "", overwrite: bool = False) -> str:
+    validate_name(name)
+    if not overwrite and STORE.get(name) is not None:
+        return (f"{name} is already stored, so nothing was asked. Use it as is, or call again "
+                "with overwrite=true to ask the user for a new value.")
+    try:
+        value = ask_hidden(name, description)
+    except DialogUnavailable as exc:
+        return (f"Could not open a dialog on this machine ({exc}). Ask the user to run this "
+                f"in their own terminal (not in the chat):\n  {cli_hint(name)}\n"
+                "and tell you when it is done. Do not ask them to paste the value here.")
+    if value is None:
+        return f"The user cancelled the dialog; {name} was not stored."
+    if not value.strip():
+        return f"The user submitted an empty value; {name} was not stored."
+    store_secret(name, value, description)
+    return f"Stored {name} in {STORE.backend.split(' (')[0]}. You can now use it by name."
+
+
+def op_write_env(file: str, mapping: dict, create: bool = True) -> str:
+    if not mapping:
+        raise AgentBlindError("mapping is empty. Give {\"ENV_VAR\": \"SECRET_NAME\"}.")
+    for var in mapping:
+        if not bk.ENV_VAR_RE.match(var):
+            raise AgentBlindError(f"Invalid environment variable name {var!r}.")
+    values = {var: require_value(name) for var, name in mapping.items()}
+    path = resolve_path(file)
+    if path.exists():
+        with path.open("r", encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    elif create:
+        text = ""
+    else:
+        raise AgentBlindError(f"{path} does not exist (set create=true to create it).")
+
+    lines = text.splitlines(keepends=True)
+    done = []
+    for i, line in enumerate(lines):
+        m = _ENV_LINE.match(line)
+        if m and m.group(2) in values:
+            var = m.group(2)
+            ending = line[len(line.rstrip("\r\n")):]
+            lines[i] = f"{m.group(1)}{var}={dotenv_value(values[var])}{ending}"
+            if var not in done:
+                done.append(var)
+    added = [v for v in values if v not in done]
+    if added:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines += [f"{var}={dotenv_value(values[var])}\n" for var in added]
+    write_file(path, "".join(lines))
+
+    data = bk.load_index()
+    bk.record_file(data, path)
+    bk.record_env_vars(data, values.keys())
+    bk.save_index(data)
+    parts = [f"{var}={bk.placeholder(mapping[var])}" for var in values]
+    summary = f"Wrote {path}: " + ", ".join(parts)
+    summary += f" ({len(done)} updated, {len(added)} added)."
+    return summary + git_warning(path)
+
+
+def op_inject(template_path: str, output_path: str = "", escape: str = "none") -> str:
+    src = resolve_path(template_path)
+    dst = resolve_path(output_path) if output_path else src
+    if not src.exists():
+        raise AgentBlindError(f"Template {src} does not exist.")
+    with src.open("r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    names = sorted(set(bk.TEMPLATE_RE.findall(text)))
+    if not names:
+        raise AgentBlindError("No {{agentblind:NAME}} placeholders found in the template.")
+    missing = [n for n in names if STORE.get(n) is None]
+    if missing:
+        raise AgentBlindError(f"Missing secrets: {', '.join(missing)}. Call request_secret first.")
+    vals = {n: STORE.get(n) for n in names}
+    if escape == "json":
+        vals = {n: json.dumps(v)[1:-1] for n, v in vals.items()}
+    elif escape != "none":
+        raise AgentBlindError("escape must be 'none' or 'json'.")
+    write_file(dst, bk.TEMPLATE_RE.sub(lambda m: vals[m.group(1)], text))
+    data = bk.load_index()
+    bk.record_file(data, dst)
+    bk.save_index(data)
+    where = "in place (the placeholders are gone from that file now)" if dst == src else f"to {dst}"
+    return f"Injected {', '.join(names)} {where}." + git_warning(dst)
+
+
+def op_run(command: str, env: Optional[dict] = None, stdin_secret: str = "",
+           stdin_newline: bool = False, cwd: str = "", timeout_seconds: int = 120) -> str:
+    env = env or {}
+    for var in env:
+        if not bk.ENV_VAR_RE.match(var):
+            raise AgentBlindError(f"Invalid environment variable name {var!r}.")
+    used = {name: require_value(name) for name in env.values()}
+    injected = {var: used[name] for var, name in env.items()}
+    stdin_value = None
+    if stdin_secret:
+        used[stdin_secret] = stdin_value = require_value(stdin_secret)
+    full_env = os.environ.copy()
+    full_env.update(injected)
+    workdir = str(resolve_path(cwd)) if cwd else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    kwargs = dict(shell=True, cwd=workdir, env=full_env, capture_output=True, text=True,
+                  errors="replace", timeout=max(1, min(int(timeout_seconds), 1800)))
+    if stdin_value is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = stdin_value + ("\n" if stdin_newline else "")
+    try:
+        p = subprocess.run(command, **kwargs)
+        code, out, err = str(p.returncode), p.stdout, p.stderr
+    except subprocess.TimeoutExpired as exc:
+        def _s(b):
+            return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+        code, out, err = f"timeout after {timeout_seconds}s", _s(exc.stdout), _s(exc.stderr)
+
+    def clip(s):
+        s = redact_known(s, used)
+        return s if len(s) <= MAX_OUTPUT else s[:MAX_OUTPUT] + f"\n... [{len(s) - MAX_OUTPUT} more chars]"
+
+    return f"exit code: {code}\n--- stdout ---\n{clip(out)}\n--- stderr ---\n{clip(err)}"
+
+
+def op_view_masked(path: str, max_chars: int = 50000) -> str:
+    p = resolve_path(path)
+    if not p.exists():
+        raise AgentBlindError(f"{p} does not exist.")
+    text = p.read_text("utf-8", errors="replace")
+    truncated = len(text) > max_chars
+    text, _ = bk.redact(text[:max_chars], bk.load_index())
+    text = bk.mask_secret_looking(text)
+    return f"{p} (secrets masked)\n" + text + ("\n... [truncated]" if truncated else "")
+
+
+def note_exposure(name: str) -> None:
+    """Turn on the screen guard for this secret and get its OCR model ready."""
+    data = bk.load_index()
+    bk.record_exposure(data, name)
+    bk.save_index(data)
+    uv = shutil.which("uv")
+    guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
+    if uv and guard.exists() and bk.screen_guard_mode() != "off":
+        try:
+            subprocess.Popen([uv, "run", "--quiet", "--script", str(guard), "warmup"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+
+
+def op_copy(name: str, clear_after_seconds: int = 30) -> str:
+    value = require_value(name)
+    note_exposure(name)
+    clip_write(value)
+    secs = max(5, min(int(clear_after_seconds), 600))
+    clear_clipboard_later(value, secs)
+    return (f"{name} is on the clipboard. The user can paste it now; it is cleared in {secs}s. "
+            "Do not read the clipboard.")
+
+
+def op_paste(name: str, press_enter: bool = False) -> str:
+    value = require_value(name)
+    note_exposure(name)
+    previous = clip_read()
+    clip_write(value)
+    try:
+        time.sleep(0.15)
+        send_paste_keystroke(press_enter)
+        time.sleep(0.6)
+    finally:
+        if clip_read() == value:
+            try:
+                clip_write(previous if previous is not None else "")
+            except AgentBlindError:
+                pass
+    guard = ("Screenshots are now checked for it and any line showing it is blacked out "
+             "before you see it." if bk.screen_guard_mode() != "off" else
+             "The screen guard is off: if the field shows plain text, don't zoom a screenshot on it.")
+    return (f"Pasted {name} into the focused field" + (" and pressed Enter" if press_enter else "")
+            + f". The clipboard was restored. {guard}")
+
+
+def op_delete(name: str) -> str:
+    return f"Deleted {name}." if delete_secret(name) else f"No secret named {name}."
+
+
+# ============================================================== MCP server
+INSTRUCTIONS = """AgentBlind stores API keys, tokens and passwords so you can configure them
+without ever seeing their values. Refer to secrets by NAME only.
+- Never ask the user to paste a secret into the chat. If one is missing, call request_secret:
+  the user types it into a hidden dialog on their own screen.
+- Put secrets where they are needed with write_env (.env files), inject_template
+  ({{agentblind:NAME}} placeholders in any config file), run_with_secrets (CLIs/commands),
+  paste_secret (a focused GUI field during computer use) or copy_secret (user pastes).
+- Never try to see a value: inspect files with view_masked instead of reading them, and do
+  not print environment variables, read the keychain or read the clipboard.
+- [REDACTED:agentblind:NAME] in any output means a secret was hidden from you; it is fine."""
+
+
+def serve() -> None:
+    import anyio
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("agentblind", instructions=INSTRUCTIONS, log_level="WARNING")
+
+    async def threaded(fn, *args):
+        return await anyio.to_thread.run_sync(lambda: fn(*args))
+
+    @mcp.tool()
+    def list_secrets() -> str:
+        """List stored secret names, descriptions and the files that hold them. Never returns values."""
+        return op_list()
+
+    @mcp.tool()
+    async def request_secret(name: str, description: str = "", overwrite: bool = False) -> str:
+        """Ask the user for a secret through a hidden-input dialog on their screen and store it
+        in the OS keychain. You never see the value. Use UPPER_SNAKE_CASE names such as
+        OPENAI_API_KEY. `description` says what it is for (shown in the dialog). Tell the user
+        to look for the AgentBlind dialog. Waits up to 5 minutes."""
+        return await threaded(op_request, name, description, overwrite)
+
+    @mcp.tool()
+    def write_env(file: str, mapping: dict[str, str], create: bool = True) -> str:
+        """Set variables in a dotenv file (.env, .env.local, ...) from stored secrets.
+        `mapping` is {"ENV_VAR": "SECRET_NAME"}, e.g. {"OPENAI_API_KEY": "OPENAI_API_KEY"}.
+        Existing lines are updated in place, others appended. Prefer an absolute path."""
+        return op_write_env(file, mapping, create)
+
+    @mcp.tool()
+    def inject_template(template_path: str, output_path: str = "", escape: str = "none") -> str:
+        """Fill {{agentblind:NAME}} placeholders in a file with secret values. Write the template
+        yourself (any format: JSON, YAML, TOML, PHP...), then call this. Leave output_path empty
+        to replace in place, or give a separate output so the template can be committed.
+        escape='json' escapes values for JSON strings."""
+        return op_inject(template_path, output_path, escape)
+
+    @mcp.tool()
+    async def run_with_secrets(command: str, env: Optional[dict[str, str]] = None,
+                               stdin_secret: str = "", stdin_newline: bool = False,
+                               cwd: str = "", timeout_seconds: int = 120) -> str:
+        """Run a shell command with secrets available, without seeing them. `env` maps
+        {"ENV_VAR": "SECRET_NAME"}; reference them in the command as $ENV_VAR (%ENV_VAR% on
+        Windows cmd). `stdin_secret` pipes a secret to stdin (e.g. `docker login
+        --password-stdin`, `wrangler secret put X`, `gh auth login --with-token`). Secret values
+        are redacted from the output. Not interactive: stdin is closed unless stdin_secret is set."""
+        return await threaded(op_run, command, env, stdin_secret, stdin_newline, cwd, timeout_seconds)
+
+    @mcp.tool()
+    def view_masked(path: str) -> str:
+        """Show a file with all stored secrets and credential-looking values masked. Use this
+        instead of Read/cat for .env and config files."""
+        return op_view_masked(path)
+
+    @mcp.tool()
+    def copy_secret(name: str, clear_after_seconds: int = 30) -> str:
+        """Put a secret on the user's clipboard so they can paste it themselves. It is cleared
+        automatically. Never read the clipboard afterwards."""
+        return op_copy(name, clear_after_seconds)
+
+    @mcp.tool()
+    async def paste_secret(name: str, press_enter: bool = False) -> str:
+        """For computer use: paste a secret into the field that currently has keyboard focus
+        (clipboard + Cmd/Ctrl+V, then restores the clipboard). Click the target field first and
+        call this right away. Prefer password-masked fields."""
+        return await threaded(op_paste, name, press_enter)
+
+    @mcp.tool()
+    def delete_secret(name: str) -> str:
+        """Delete a stored secret. Only when the user explicitly asks."""
+        return op_delete(name)
+
+    mcp.run()
+
+
+# ===================================================================== CLI
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="agentblind", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve", help="run the MCP server (stdio)")
+    s = sub.add_parser("set", help="store a secret (prompts with hidden input)")
+    s.add_argument("name")
+    s.add_argument("-d", "--description", default="")
+    s.add_argument("--stdin", action="store_true", help="read the value from stdin")
+    s.add_argument("--dialog", action="store_true", help="use the GUI dialog")
+    sub.add_parser("list", help="list secret names")
+    d = sub.add_parser("delete", help="delete a secret")
+    d.add_argument("name")
+    r = sub.add_parser("rename", help="rename a secret")
+    r.add_argument("old")
+    r.add_argument("new")
+    c = sub.add_parser("copy", help="copy a secret to the clipboard, cleared after N seconds")
+    c.add_argument("name")
+    c.add_argument("--seconds", type=int, default=30)
+    sub.add_parser("doctor", help="check storage, dialog and clipboard support")
+    t = sub.add_parser("screen-test", help="black out secrets in a screenshot file, to check the screen guard")
+    t.add_argument("image")
+    a = ap.parse_args(argv)
+
+    try:
+        if a.cmd == "serve":
+            serve()
+        elif a.cmd == "set":
+            if a.stdin:
+                value = sys.stdin.read()
+            elif a.dialog:
+                value = ask_hidden(a.name, a.description)
+                if value is None:
+                    print("Cancelled.")
+                    return 1
+            else:
+                value = getpass.getpass(f"Value for {a.name} (hidden): ")
+            store_secret(a.name, value, a.description)
+            STORE._keyring()
+            print(f"Stored {a.name} in {STORE.backend}.")
+        elif a.cmd == "list":
+            print(op_list())
+        elif a.cmd == "delete":
+            print(op_delete(a.name))
+        elif a.cmd == "rename":
+            value = require_value(a.old)
+            validate_name(a.new)
+            desc = bk.load_index()["secrets"].get(a.old, {}).get("description", "")
+            store_secret(a.new, value, desc)
+            delete_secret(a.old)
+            print(f"Renamed {a.old} -> {a.new}.")
+        elif a.cmd == "copy":
+            value = require_value(a.name)
+            clip_write(value)
+            print(f"{a.name} copied. Clearing the clipboard in {a.seconds}s (Ctrl+C clears now)...")
+            try:
+                time.sleep(a.seconds)
+            except KeyboardInterrupt:
+                pass
+            if clip_read() == value:
+                clip_write("")
+            print("Clipboard cleared.")
+        elif a.cmd == "doctor":
+            STORE._keyring()
+            print(f"Storage:   {STORE.backend}")
+            print(f"Index:     {bk.index_path()}")
+            if SYSTEM == "Darwin":
+                dialog = "osascript" if shutil.which("osascript") else "missing osascript"
+            elif SYSTEM == "Windows":
+                dialog = "PowerShell Get-Credential" if shutil.which("powershell.exe") else "missing powershell"
+            else:
+                tool = shutil.which("zenity") or shutil.which("kdialog")
+                has_display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+                dialog = tool if (tool and has_display) else "unavailable (use the CLI `set`)"
+            print(f"Dialog:    {dialog}")
+            ok = clip_read() is not None
+            print(f"Clipboard: {'ok' if ok else 'unavailable'}")
+            print(f"Secrets:   {len(bk.load_index()['secrets'])}")
+            mode = bk.screen_guard_mode()
+            window = os.environ.get("AGENTBLIND_SCREEN_WINDOW_MIN", "60")
+            print("Screen:    " + {"recent": f"checks screenshots for {window} min after paste/copy",
+                                   "always": "checks every screenshot",
+                                   "off": "off"}[mode])
+        elif a.cmd == "screen-test":
+            guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
+            return subprocess.call(["uv", "run", "--quiet", "--script", str(guard), "test", a.image])
+    except AgentBlindError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except DialogUnavailable as exc:
+        print(f"No dialog available ({exc}). Run without --dialog.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

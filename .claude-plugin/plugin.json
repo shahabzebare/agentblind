@@ -1,0 +1,15 @@
+{
+  "name": "agentblind",
+  "displayName": "AgentBlind",
+  "version": "0.2.0",
+  "description": "Let AI agents set up API keys without seeing them: keychain storage, hidden-input dialogs, .env and template injection, paste-into-field for computer use with OCR screenshot redaction, and guards that block or redact leaks.",
+  "author": { "name": "Shahab Zebari" },
+  "license": "MIT",
+  "keywords": ["secrets", "api-keys", "security", "keychain", "env", "computer-use"],
+  "mcpServers": {
+    "agentblind": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--script", "${CLAUDE_PLUGIN_ROOT}/server/agentblind.py", "serve"]
+    }
+  }
+}
