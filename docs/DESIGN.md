@@ -111,9 +111,18 @@ non-secret lines so the agent never edits the file), `inject_template`
 
 ## Tested (Linux sandbox, Xvfb)
 
-v0.3.0: `tests/test_agentblind.py` (23 tests: escaped and short values, no in-place
+v0.3.0: `tests/test_agentblind.py` (24 tests: escaped and short values, no in-place
 injection, fail-closed prompt/pre/post, the Bash exit trap under bash and dash).
-`claude plugin validate` passes. Not yet run in a live Claude Code session: the exit trap
+`claude plugin validate` passes. A further test checks that `hooks/guard.py` and `lib/`
+import only the standard library.
+
+CI (`.github/workflows/tests.yml`): every push and pull request runs the tests on Ubuntu
+and macOS with Python 3.10 and 3.13 (bash, zsh and sh for the exit trap), with
+`AGENTBLIND_STORE=file` so no runner keychain is touched, and runs `claude plugin validate`.
+No test needs a display yet, so there is no Xvfb; dialog, clipboard and screen-guard tests
+are still manual (see v0.2.0 below).
+
+Not yet run in a live Claude Code session: the exit trap
 (check it doesn't add permission prompts for allow-listed commands), `onFailure`, and
 what the changed-file note shows.
 
@@ -150,6 +159,7 @@ copies. The file fallback store is plaintext.
 2. macOS Vision OCR engine (no 500 MB download, faster), keeping RapidOCR as the fallback.
 3. Before `paste_secret`, detect whether the focused field is a secure field (macOS AX,
    Windows UIA) and tell the agent.
-4. Grow `tests/` (started in v0.3.0) and add GitHub Actions (Linux with Xvfb, macOS).
+4. Grow `tests/` (started in v0.3.0) to cover dialogs, clipboard and the screen guard,
+   with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
 5. Publish: GitHub marketplace, MCP registry listing, optional PyPI package `agentblind`.
 6. Windows live test and polish.
