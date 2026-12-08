@@ -248,5 +248,23 @@ class TestFailedCommandsAreRedacted(Base):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+class TestStdlibOnly(unittest.TestCase):
+    """hooks/guard.py and lib/ run with plain python3, so they may import only the stdlib."""
+
+    def test_guard_and_lib_import_only_stdlib(self):
+        import ast
+        allowed = set(sys.stdlib_module_names) | {p.stem for p in (ROOT / "lib").glob("*.py")}
+        for path in [GUARD, *sorted((ROOT / "lib").glob("*.py"))]:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [node.module]
+                else:
+                    continue
+                for name in names:
+                    self.assertIn(name.split(".")[0], allowed, f"{path.name} imports {name}")
+
+
 if __name__ == "__main__":
     unittest.main()
