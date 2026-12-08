@@ -34,9 +34,10 @@ to go.
 
 **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs the
 server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-automatically. The Claude Code hooks need only Python 3.8+ or uv, and find either one even
-when it isn't on Claude Code's `PATH` (a Claude Code started from the Dock often doesn't
-see `~/.local/bin`, where uv installs). On Windows the hooks run in Git Bash, so install
+automatically. The Claude Code hooks need only Python 3.8+ or uv. The hooks and the MCP
+server find uv even when it isn't on Claude Code's `PATH` (a Claude Code started from the
+Dock often doesn't see `~/.local/bin`, where uv installs): they also look in
+`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. On Windows the hooks run in Git Bash, so install
 [Git for Windows](https://git-scm.com/downloads/win).
 
 If neither Python 3 nor uv can be found, the hooks don't lock you out. Every message gets
@@ -186,11 +187,12 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 
 ## Platform notes
 
-- **macOS:** if `/plugin` shows the agentblind MCP server as failed, Claude Code can't
-  find `uv`. Run `uv --version` in Terminal; if uv is installed in `~/.local/bin`, start
-  Claude Code from that terminal or link it somewhere the app looks, e.g.
-  `sudo ln -s ~/.local/bin/uv /usr/local/bin/uv`. The hooks find it either way. The
-  first keychain access may prompt "python wants to use your keychain": choose *Always Allow*. `paste_secret` needs Accessibility permission for the app running
+- **macOS:** if `/plugin` or `/mcp` shows the agentblind MCP server as failed, open its
+  log (the path is shown there). `uv was not found` means uv isn't installed in any of the
+  places above: install it, or set `AGENTBLIND_UV` to its full path. After a failure Claude
+  Code waits 15 minutes before retrying; reconnect from `/mcp` or restart Claude Code to
+  retry now. The first keychain access may prompt "python wants to use your keychain":
+  choose *Always Allow*. `paste_secret` needs Accessibility permission for the app running
   the agent (System Settings > Privacy & Security > Accessibility).
 - **Windows:** the dialog is Windows PowerShell's credential prompt. The user-name box is
   pre-filled with the secret name, and only the password box matters. `run_with_secrets`
@@ -219,6 +221,8 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 .claude-plugin/plugin.json       plugin manifest (declares the MCP server)
 .claude-plugin/marketplace.json  lets the repo be added as a marketplace
 server/agentblind.py               MCP server + CLI (single uv script)
+server/run-server, run-server.cmd  find uv and start the server (POSIX / Windows)
+lib/find-uv.sh                   where the POSIX launchers look for uv
 hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction
 hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)

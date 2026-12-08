@@ -1,0 +1,12 @@
+#!/bin/sh
+# Start the AgentBlind MCP server (or its CLI) with uv, finding uv even when it isn't
+# on Claude Code's PATH. plugin.json runs this; Windows runs run-server.cmd instead.
+here=$(dirname "$0")
+. "$here/../lib/find-uv.sh"
+if uv=$(find_uv); then
+    AGENTBLIND_UV="$uv"
+    export AGENTBLIND_UV
+    exec "$uv" run --quiet --script "$here/agentblind.py" "$@"
+fi
+echo "AgentBlind: uv was not found on PATH or in ~/.local/bin, ~/.cargo/bin, /opt/homebrew/bin or /usr/local/bin. $UV_HELP" >&2
+exit 127
