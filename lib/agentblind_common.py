@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import shlex
 import time
 import urllib.parse
 from pathlib import Path
@@ -22,6 +23,7 @@ ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 TEMPLATE_RE = re.compile(r"\{\{\s*agentblind:([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*\}\}")
 PREFIX_LEN = 6
 MIN_REDACT_LEN = 8
+FP_VERSION = 2  # bump when variants() changes, so old fingerprints get refreshed
 
 
 def placeholder(name: str) -> str:
@@ -167,18 +169,46 @@ def _mac(key: bytes, s: str) -> str:
     return hashlib.blake2b(s.encode("utf-8"), key=key, digest_size=16).hexdigest()
 
 
-def variants(value: str) -> list:
-    """The forms a secret commonly shows up in: raw, base64, URL-encoded."""
+_SAFE_RAW = re.compile(r"^[A-Za-z0-9_\-./:+@%,~^]+$")
+
+
+def dotenv_escape(value: str) -> str:
+    """The inside of a double-quoted dotenv value, as write_env writes it."""
+    return (value.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("$", "\\$").replace("\n", "\\n"))
+
+
+def dotenv_value(value: str) -> str:
+    """How write_env writes a value into a dotenv file."""
+    if _SAFE_RAW.match(value):
+        return value
+    if "'" not in value and "\n" not in value:
+        return f"'{value}'"
+    return f'"{dotenv_escape(value)}"'
+
+
+def forms(value: str) -> list:
+    """Every form a secret commonly shows up in, including the escaped forms that
+    AgentBlind itself writes (dotenv, JSON) and shell quoting."""
     out = []
     for v in (
         value,
         base64.b64encode(value.encode("utf-8")).decode("ascii"),
         base64.b64encode((value + "\n").encode("utf-8")).decode("ascii"),  # echo "$X" | base64
         urllib.parse.quote(value, safe=""),
+        json.dumps(value)[1:-1],                      # inject_template escape="json"
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        dotenv_escape(value),                         # write_env, double-quoted
+        shlex.quote(value),
     ):
-        if len(v) >= MIN_REDACT_LEN and v not in out:
+        if v and v not in out:
             out.append(v)
     return out
+
+
+def variants(value: str) -> list:
+    """The forms long enough to fingerprint (the hooks can't safely match shorter ones)."""
+    return [v for v in forms(value) if len(v) >= MIN_REDACT_LEN]
 
 
 def fingerprints(data: dict, value: str) -> list:

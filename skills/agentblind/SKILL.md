@@ -16,6 +16,9 @@ tools put the real value where it needs to go.
   environment variables, don't read the keychain or the clipboard. Hooks block these.
 - `[REDACTED:agentblind:NAME]` in any output means a value was hidden from you. That
   is expected; the real value is in place. Don't try to recover it.
+- Never create, Read, Edit or Write a file that holds (or will hold) a secret yourself.
+  Let `write_env` or `inject_template` create it. Claude Code shows you a file you have
+  touched when it changes on disk, so touching it first would expose the value.
 
 ## Workflow
 
@@ -27,8 +30,8 @@ tools put the real value where it needs to go.
 
 | Need | Tool |
 | --- | --- |
-| `.env` file | `write_env(file, {"ENV_VAR": "SECRET_NAME"})` |
-| JSON / YAML / TOML / PHP / any config | write the file with `{{agentblind:NAME}}` placeholders, then `inject_template` |
+| `.env` file | `write_env(file, {"ENV_VAR": "SECRET_NAME"}, plain={"APP_ENV": "local"})`: `plain` sets the non-secret lines, so you never edit the file |
+| JSON / YAML / TOML / PHP / any config | write a template such as `config.json.agentblind` with `{{agentblind:NAME}}` placeholders, then `inject_template("config.json.agentblind")`: the output goes to `config.json`. To change it later, edit the template and inject again |
 | CLI that reads env vars or stdin (gh, wrangler, docker login, vercel, curl, php artisan) | `run_with_secrets` |
 | A GUI field during computer use | click the field, then `paste_secret(name)` |
 | The user wants to paste it themselves | `copy_secret(name)` |
@@ -57,3 +60,8 @@ UPPER_SNAKE_CASE, provider plus purpose: `OPENAI_API_KEY`, `STRIPE_SECRET_KEY_LI
   gitignored. `write_env` and `inject_template` warn when they are not.
 - `run_with_secrets` is not interactive. For a CLI that prompts, look for a flag
   that reads from stdin or an env var.
+- While secrets are stored, a Bash command that fails still exits 0 and ends with
+  `[exit code N]` on stderr. Treat that as the command failing. (This lets AgentBlind
+  redact the output of failed commands too.)
+- Values shorter than 8 characters are hidden by AgentBlind's own tools but not in other
+  tool output. Use `view_masked` and `run_with_secrets` for those.

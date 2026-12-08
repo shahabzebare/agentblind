@@ -24,7 +24,7 @@ to go.
 | MCP server (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. |
 | Prompt guard (Claude Code hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
 | Read guard (Claude Code hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
-| Output redaction (Claude Code hook) | If a stored secret shows up in any tool output (raw, base64 or URL-encoded), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. |
+| Output redaction (Claude Code hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see below). |
 | Screen guard (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
 | Skill + `/agentblind:add` command | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys. |
 
@@ -39,7 +39,7 @@ automatically.
 Push this folder to a GitHub repo, then in Claude Code:
 
 ```
-/plugin marketplace add YOUR_GITHUB_USER/agentblind
+/plugin marketplace add shahabzebare/agentblind
 /plugin install agentblind@agentblind
 ```
 
@@ -90,8 +90,9 @@ Just ask for the task. The agent handles the rest:
 - *"Add my Stripe key to the Laravel .env"*: the agent calls `request_secret`, a dialog
   pops up on your screen, and you paste the key there. Then `write_env` writes it.
 - *"Log the GitHub CLI in"*: `run_with_secrets("gh auth login --with-token", stdin_secret="GITHUB_TOKEN")`.
-- *"Fill in config/services.json"*: the agent writes `{{agentblind:MAPS_API_KEY}}`
-  placeholders, then calls `inject_template`.
+- *"Fill in config/services.json"*: the agent writes `config/services.json.agentblind` with
+  `{{agentblind:MAPS_API_KEY}}` placeholders, then calls `inject_template`, which writes
+  `config/services.json`. Templates are never filled in place (see the security model).
 - *Computer use, "paste my OpenAI key into the app's settings"*: the agent clicks the
   field, then calls `paste_secret`. The clipboard is restored right after, and the screen
   guard blacks out the key in the screenshots that follow, even if the field shows plain
@@ -154,6 +155,24 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
   in `~/.agentblind/vault.json` with mode 600. That is plaintext on disk; `agentblind doctor`
   tells you which store is in use.
 - `~/.agentblind/index.json` holds names and keyed fingerprints for redaction, never values.
+  The fingerprint key is in the same file, so anyone who can read it could test guesses
+  offline. That is harmless for random API keys but not for short, guessable passwords.
+- **Fail closed.** The prompt and read guards set `onFailure: "block"` (Claude Code
+  v2.1.295 or later): if the hook can't run, crashes or times out, the message or command
+  is blocked rather than let through. If output redaction itself fails, the output is hidden.
+- **Failing commands.** Claude Code sends a failed command's output through a hook event
+  that can't rewrite it. So while secrets are stored, AgentBlind runs each Bash command
+  with an exit trap: it always exits 0, and a failure ends with `[exit code N]` on stderr.
+  Turn this off with `AGENTBLIND_SAFE_EXIT=off` (failed output is then not redacted).
+  PowerShell commands and other MCP servers' error results are not covered yet.
+- **Files Claude touched.** Claude Code shows the model a file it wrote or read when that
+  file changes on disk, and re-reads recent files after compaction. So AgentBlind never
+  fills a template in place, and the skill tells the agent to let `write_env` and
+  `inject_template` create the files that hold secrets. If the agent already opened or
+  wrote a file, don't put secrets into that same file in the same session.
+- **Short values.** Values under 8 characters are hidden by AgentBlind's own tools
+  (`view_masked`, `run_with_secrets`) but the hooks can't match them in other output.
+  `agentblind set` warns about them.
 
 ## Platform notes
 
@@ -174,6 +193,8 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 | `AGENTBLIND_HOME` | Where the index (and the fallback vault) live. Default `~/.agentblind` |
 | `AGENTBLIND_STORE=file` | Force the file vault instead of the OS keychain |
 | `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher |
+| `AGENTBLIND_PRE_GUARD=off` | Disable the read guard (blocking `cat .env`, `printenv`, ...) |
+| `AGENTBLIND_SAFE_EXIT=off` | Don't wrap Bash commands with the exit trap (failed commands' output is then not redacted) |
 | `AGENTBLIND_SCREEN_GUARD` | `recent` (default: after a paste or copy), `always` (every screenshot, all secrets) or `off` |
 | `AGENTBLIND_SCREEN_WINDOW_MIN` | How long the guard stays on after a paste or copy. Default `60` |
 | `AGENTBLIND_SCREEN_STRICT=off` | Only cover lines that match a stored secret, not unreadable or random-looking text |
@@ -190,6 +211,7 @@ lib/agentblind_common.py           shared stdlib helpers (no secret access)
 skills/agentblind/SKILL.md         how the agent should handle secrets
 commands/add.md                  /agentblind:add
 docs/DESIGN.md                   architecture, decisions, test status, roadmap
+tests/                           unit tests: python3 -m unittest discover -s tests
 ```
 
 ## License
