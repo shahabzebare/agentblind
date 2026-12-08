@@ -14,6 +14,7 @@ import os
 import re
 import secrets as _secrets
 import shlex
+import shutil
 import time
 import urllib.parse
 from pathlib import Path
@@ -52,6 +53,27 @@ def ensure_home() -> Path:
     except OSError:
         pass
     return h
+
+
+def find_uv():
+    """Path to uv, or None. Looks beyond PATH: Claude Code started from the Dock or
+    Start menu often has a PATH without ~/.local/bin, where uv installs."""
+    exe = "uv.exe" if os.name == "nt" else "uv"
+    hm = Path.home()
+    candidates = [os.environ.get("AGENTBLIND_UV"), shutil.which("uv")]
+    for env in ("UV_INSTALL_DIR", "XDG_BIN_HOME"):
+        if os.environ.get(env):
+            candidates.append(os.path.join(os.environ[env], exe))
+    candidates += [str(hm / ".local" / "bin" / exe), str(hm / ".cargo" / "bin" / exe),
+                   "/opt/homebrew/bin/uv", "/usr/local/bin/uv", "/usr/bin/uv"]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+UV_MISSING = ("uv was not found. Install it (https://docs.astral.sh/uv/getting-started/"
+              "installation/) and restart Claude Code.")
 
 
 def norm(p) -> str:

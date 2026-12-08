@@ -651,7 +651,7 @@ def note_exposure(name: str) -> None:
     data = bk.load_index()
     bk.record_exposure(data, name)
     bk.save_index(data)
-    uv = shutil.which("uv")
+    uv = bk.find_uv()
     guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
     if uv and guard.exists() and bk.screen_guard_mode() != "off":
         try:
@@ -878,7 +878,10 @@ def main(argv=None) -> int:
                                    "off": "off"}[mode])
         elif a.cmd == "screen-test":
             guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
-            return subprocess.call(["uv", "run", "--quiet", "--script", str(guard), "test", a.image])
+            uv = bk.find_uv()
+            if not uv:
+                raise AgentBlindError(bk.UV_MISSING)
+            return subprocess.call([uv, "run", "--quiet", "--script", str(guard), "test", a.image])
     except AgentBlindError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

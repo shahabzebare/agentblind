@@ -32,7 +32,15 @@ to go.
 
 **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs the
 server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-automatically.
+automatically. The Claude Code hooks need only Python 3.8+ or uv, and find either one even
+when it isn't on Claude Code's `PATH` (a Claude Code started from the Dock often doesn't
+see `~/.local/bin`, where uv installs). On Windows the hooks run in Git Bash, so install
+[Git for Windows](https://git-scm.com/downloads/win).
+
+If neither Python 3 nor uv can be found, the hooks don't lock you out. Every message gets
+a warning that AgentBlind isn't protecting the session, and a message that looks like it
+holds a key is still blocked. If a guard is installed but fails or times out, it blocks
+(see the security model).
 
 ### Claude Code
 
@@ -176,8 +184,11 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 
 ## Platform notes
 
-- **macOS:** the first keychain access may prompt "python wants to use your keychain":
-  choose *Always Allow*. `paste_secret` needs Accessibility permission for the app running
+- **macOS:** if `/plugin` shows the agentblind MCP server as failed, Claude Code can't
+  find `uv`. Run `uv --version` in Terminal; if uv is installed in `~/.local/bin`, start
+  Claude Code from that terminal or link it somewhere the app looks, e.g.
+  `sudo ln -s ~/.local/bin/uv /usr/local/bin/uv`. The hooks find it either way. The
+  first keychain access may prompt "python wants to use your keychain": choose *Always Allow*. `paste_secret` needs Accessibility permission for the app running
   the agent (System Settings > Privacy & Security > Accessibility).
 - **Windows:** the dialog is Windows PowerShell's credential prompt. The user-name box is
   pre-filled with the secret name, and only the password box matters. `run_with_secrets`
@@ -194,6 +205,7 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 | `AGENTBLIND_STORE=file` | Force the file vault instead of the OS keychain |
 | `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher |
 | `AGENTBLIND_PRE_GUARD=off` | Disable the read guard (blocking `cat .env`, `printenv`, ...) |
+| `AGENTBLIND_PYTHON` | The Python the hooks run with, if the usual search picks the wrong one (`none` makes them use uv) |
 | `AGENTBLIND_SAFE_EXIT=off` | Don't wrap Bash commands with the exit trap (failed commands' output is then not redacted) |
 | `AGENTBLIND_SCREEN_GUARD` | `recent` (default: after a paste or copy), `always` (every screenshot, all secrets) or `off` |
 | `AGENTBLIND_SCREEN_WINDOW_MIN` | How long the guard stays on after a paste or copy. Default `60` |
@@ -206,6 +218,7 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 .claude-plugin/marketplace.json  lets the repo be added as a marketplace
 server/agentblind.py               MCP server + CLI (single uv script)
 hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction
+hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)
 skills/agentblind/SKILL.md         how the agent should handle secrets
