@@ -10,7 +10,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -182,7 +181,7 @@ def hide_images(x, why: str):
 
 def screen_check(resp):
     """Run OCR redaction in its own uv env. Returns (response, note for Claude)."""
-    uv = shutil.which("uv")
+    uv = bk.find_uv()
     failed = "replaced the screenshot with a notice because the screen check could not run"
     if not uv:
         return hide_images(resp, "uv not found"), failed
@@ -311,9 +310,9 @@ STORE_BUDGET = 60  # seconds for all stores together; the hook's own timeout is 
 
 def store_via_cli(name: str, value: str, deadline: float):
     """Store one value through the CLI. Returns an error message (never the value) or None."""
-    uv = shutil.which("uv")
+    uv = bk.find_uv()
     if not uv:
-        return "uv is not installed"
+        return bk.UV_MISSING
     left = deadline - time.monotonic()
     if left < 2:
         return "ran out of time"

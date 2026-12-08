@@ -248,6 +248,91 @@ class TestFailedCommandsAreRedacted(Base):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+LAUNCHER = ROOT / "hooks" / "run-guard.sh"
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs sh")
+class TestLauncher(Base):
+    """A missing uv must not lock the user out; a broken guard must still block."""
+
+    def launch(self, mode: str, event, **env) -> tuple:
+        fake_home = tempfile.mkdtemp(prefix="agentblind-home-")
+        base = {"PATH": "/usr/bin:/bin", "HOME": fake_home, "AGENTBLIND_HOME": HOME,
+                "AGENTBLIND_STORE": "file"}
+        raw = event if isinstance(event, str) else json.dumps(event)
+        p = subprocess.run(["sh", str(LAUNCHER), mode], input=raw, capture_output=True,
+                           text=True, env={**base, **env}, timeout=120)
+        out = json.loads(p.stdout) if p.stdout.strip() else None
+        return p.returncode, out, p.stderr
+
+    def test_hooks_use_the_launcher(self):
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        for ev, groups in hooks.items():
+            for group in groups:
+                for h in group["hooks"]:
+                    self.assertIn("run-guard.sh", h["command"], ev)
+                    self.assertNotIn("args", h, ev)
+
+    def test_runs_guard_with_python(self):
+        code, out, _ = self.launch("pre", {"tool_name": "Bash", "tool_input": {"command": "printenv"}},
+                                   AGENTBLIND_PYTHON=sys.executable)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_finds_uv_outside_path(self):
+        uv = shutil.which("uv")
+        if not uv:
+            self.skipTest("needs uv")
+        home = Path(tempfile.mkdtemp(prefix="agentblind-home-"))
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "uv").symlink_to(uv)
+        raw = json.dumps({"tool_name": "Bash", "tool_input": {"command": "printenv"}})
+        p = subprocess.run(["sh", str(LAUNCHER), "pre"], input=raw, capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin", "HOME": str(home), "AGENTBLIND_HOME": HOME,
+                                "AGENTBLIND_PYTHON": "none"}, timeout=300)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny",
+                         p.stderr)
+
+    def test_broken_guard_still_fails(self):
+        fake = Path(tempfile.mkdtemp()) / "python3"
+        fake.write_text('#!/bin/sh\ncase "$1" in -c) exit 0;; esac\ncat >/dev/null; exit 7\n')
+        fake.chmod(0o755)
+        code, out, _ = self.launch("prompt", {"prompt": "hi"}, AGENTBLIND_PYTHON=str(fake))
+        self.assertEqual(code, 7)  # with onFailure "block", Claude Code blocks the prompt
+
+    def test_no_interpreter_warns_instead_of_locking_out(self):
+        code, out, _ = self.launch("prompt", {"prompt": "please fix the tests"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(code, 0)
+        self.assertNotIn("decision", out)
+        self.assertIn("not protecting", out["systemMessage"])
+        for mode in ("pre", "post"):
+            code, out, _ = self.launch(mode, {"tool_name": "Bash", "tool_input": {"command": "env"}},
+                                       AGENTBLIND_PYTHON="none")
+            self.assertEqual((code, out), (0, None))
+
+    def test_no_interpreter_still_blocks_obvious_keys(self):
+        code, out, err = self.launch("prompt", {"prompt": f"my key is {LONG}"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(out["decision"], "block")
+        self.assertTrue(out["hookSpecificOutput"]["suppressOriginalPrompt"])
+        self.assertNotIn(LONG, json.dumps(out) + err)
+
+    def test_find_uv_looks_beyond_path(self):
+        home = Path(tempfile.mkdtemp(prefix="agentblind-home-"))
+        target = home / ".local" / "bin" / "uv"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\n")
+        target.chmod(0o755)
+        old = dict(os.environ)
+        try:
+            os.environ.update(HOME=str(home), PATH="/nonexistent")
+            for var in ("AGENTBLIND_UV", "UV_INSTALL_DIR", "XDG_BIN_HOME"):
+                os.environ.pop(var, None)
+            self.assertEqual(bk.find_uv(), str(target))
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+
+@unittest.skipUnless(hasattr(sys, "stdlib_module_names"), "needs Python 3.10+")
 class TestStdlibOnly(unittest.TestCase):
     """hooks/guard.py and lib/ run with plain python3, so they may import only the stdlib."""
 

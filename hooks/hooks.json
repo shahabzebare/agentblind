@@ -5,8 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv",
-            "args": ["run", "--quiet", "--script", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.py", "prompt"],
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh\" prompt",
             "timeout": 90,
             "onFailure": "block"
           }
@@ -19,8 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv",
-            "args": ["run", "--quiet", "--script", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.py", "pre"],
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh\" pre",
             "timeout": 15,
             "onFailure": "block"
           }
@@ -32,8 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv",
-            "args": ["run", "--quiet", "--script", "${CLAUDE_PLUGIN_ROOT}/hooks/guard.py", "post"],
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run-guard.sh\" post",
             "timeout": 90
           }
         ]

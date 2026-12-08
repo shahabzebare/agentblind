@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-08, v0.3.0. Author: Shahab Zebari.
+Status as of 2026-12-08, v0.3.1. Author: Shahab Zebari.
 
 ## Problem
 
@@ -20,7 +20,8 @@ only ever handling a secret's **name**.
 4. Fail closed: the prompt and read guards block when they fail (`onFailure: "block"`,
    plus an internal-error path that blocks), output redaction hides an output it can't
    check, and if the screen check can't run, the screenshot is replaced with a notice.
-   Hook errors name only the exception type, never its text.
+   Hook errors name only the exception type, never its text. A missing interpreter is a
+   setup problem, not a broken guard, so it warns instead of blocking (see Decisions).
 
 ## Layout
 
@@ -30,8 +31,9 @@ only ever handling a secret's **name**.
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
-| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | exec form via `uv run --script`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
-| `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; one test needs uv |
+| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
+| `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
+| `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; tests that need uv skip without it |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
 
@@ -101,6 +103,15 @@ non-secret lines so the agent never edits the file), `inject_template`
   unredacted. Making every command exit 0 sends all output through `PostToolUse`. Plugin
   hooks may change Bash input without auto mode's "changed after review" denial. Cost: Claude
   sees `[exit code N]` instead of a failed call, and a failed command's `cd` now carries over.
+- **Hook launcher (v0.3.1):** v0.3.0 ran the hooks as `uv run` in exec form with
+  `onFailure: "block"`. A Claude Code that couldn't find `uv` (common when started from
+  the macOS Dock) then blocked every prompt and locked the user out. `guard.py` is
+  stdlib-only, so `run-guard.sh` now runs it with any Python 3.8+ and falls back to uv,
+  looking beyond `PATH`. If guard.py runs and fails, its exit code passes through and the
+  action is blocked. If there is no interpreter at all, the prompt hook warns on every
+  message (`systemMessage`) and blocks only messages that match an obvious key pattern
+  (plain `grep`); pre and post let the call through. `lib.find_uv()` does the same uv
+  search for the prompt guard's storing and the screen guard.
 - **No in-place injection (v0.3.0):** Claude Code shows the model files it wrote or read
   when they change on disk, and re-reads up to five recent ones after compaction. Neither
   passes through PostToolUse, so a template Claude wrote must never become the file that
@@ -110,6 +121,11 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.3.1: 31 tests, adding the launcher: runs guard.py with Python, finds uv outside
+`PATH`, passes a broken guard's exit code through, warns without an interpreter and still
+blocks obvious keys. Suite passes on Python 3.8, 3.9, 3.10 and 3.13 (the stdlib-only
+check needs 3.10+). Not tested on macOS or Windows (Git Bash) by hand yet.
 
 v0.3.0: `tests/test_agentblind.py` (24 tests: escaped and short values, no in-place
 injection, fail-closed prompt/pre/post, the Bash exit trap under bash and dash).
