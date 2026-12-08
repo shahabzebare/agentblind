@@ -1,5 +1,7 @@
 # AgentBlind
 
+[![Tests](https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml/badge.svg)](https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml)
+
 Let AI agents set up API keys without ever seeing them.
 
 Coding agents such as Claude Code often stop at "paste your API key here", or refuse to
@@ -212,7 +214,12 @@ skills/agentblind/SKILL.md         how the agent should handle secrets
 commands/add.md                  /agentblind:add
 docs/DESIGN.md                   architecture, decisions, test status, roadmap
 tests/                           unit tests: python3 -m unittest discover -s tests
+.github/workflows/tests.yml      CI: tests on Linux and macOS, plugin validation
 ```
+
+GitHub Actions runs the tests on Ubuntu and macOS (Python 3.10 and 3.13) for every push
+and pull request, using the file store so no keychain is touched, and runs
+`claude plugin validate .`.
 
 ## License
 
