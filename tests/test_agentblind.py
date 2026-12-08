@@ -1,0 +1,252 @@
+"""AgentBlind tests (stdlib unittest).
+
+    python3 -m unittest discover -s tests -v
+
+Uses a throwaway AGENTBLIND_HOME and the file store, so no keychain is touched. Tests
+that go through `uv run` (the prompt guard storing a value) are skipped without uv.
+"""
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GUARD = ROOT / "hooks" / "guard.py"
+sys.path.insert(0, str(ROOT / "lib"))
+
+HOME = tempfile.mkdtemp(prefix="agentblind-test-")
+os.environ["AGENTBLIND_HOME"] = HOME
+os.environ["AGENTBLIND_STORE"] = "file"
+
+import agentblind_common as bk  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("agentblind_server", ROOT / "server" / "agentblind.py")
+srv = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(srv)
+
+LONG = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+WEIRD = "Pa$$w0rd!x\"q'z\\end"
+SHORT = "hunter2"
+
+
+def hook(mode: str, event, env=None) -> tuple:
+    """Run guard.py like Claude Code does. Returns (exit code, parsed stdout or None, stderr)."""
+    raw = event if isinstance(event, str) else json.dumps(event)
+    p = subprocess.run([sys.executable, str(GUARD), mode], input=raw, capture_output=True,
+                       text=True, encoding="utf-8", env={**os.environ, **(env or {})}, timeout=120)
+    out = json.loads(p.stdout) if p.stdout.strip() else None
+    return p.returncode, out, p.stderr
+
+
+def bash_event(stdout: str) -> dict:
+    return {"tool_name": "Bash", "tool_response": {
+        "stdout": stdout, "stderr": "", "interrupted": False, "isImage": False}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(HOME, ignore_errors=True)
+        os.makedirs(HOME)
+        srv.STORE._decided = False
+        self.dir = Path(tempfile.mkdtemp(prefix="agentblind-proj-"))
+        srv.store_secret("LONG_KEY", LONG)
+        srv.store_secret("WEIRD_PW", WEIRD)
+        srv.store_secret("SHORT_PW", SHORT)
+
+    def assertNoValues(self, text: str):
+        for v in (LONG, WEIRD, SHORT):
+            for f in bk.forms(v):
+                if len(f) >= srv.EXACT_MIN:
+                    self.assertNotIn(f, text)
+
+
+class TestEscapedAndShortValues(Base):
+    """H3: escaped forms that AgentBlind writes, and short values."""
+
+    def test_forms_include_written_escapes(self):
+        f = bk.forms(WEIRD)
+        self.assertIn(json.dumps(WEIRD)[1:-1], f)
+        self.assertIn(bk.dotenv_escape(WEIRD), f)
+
+    def test_post_hook_redacts_dotenv_and_json_forms(self):
+        for text in (f'DB="{bk.dotenv_escape(WEIRD)}"', '{"k": ' + json.dumps(WEIRD) + "}"):
+            code, out, _ = hook("post", bash_event(text))
+            self.assertEqual(code, 0)
+            self.assertIsNotNone(out, text)
+            self.assertNotIn(WEIRD[:8], out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+
+    def test_write_env_then_view_masked(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"DB_URL": "WEIRD_PW", "PIN": "SHORT_PW", "K": "LONG_KEY"},
+                         plain={"APP_ENV": "local"})
+        text = env.read_text()
+        self.assertIn("APP_ENV=local", text)
+        shown = srv.op_view_masked(str(env))
+        self.assertNoValues(shown)
+        self.assertIn("APP_ENV=local", shown)
+
+    def test_inject_json_then_view_masked(self):
+        tpl = self.dir / "c.json.agentblind"
+        tpl.write_text('{"a": "{{agentblind:WEIRD_PW}}", "b": "{{agentblind:SHORT_PW}}"}')
+        srv.op_inject(str(tpl), escape="json")
+        out = self.dir / "c.json"
+        self.assertEqual(json.loads(out.read_text()), {"a": WEIRD, "b": SHORT})
+        self.assertNoValues(srv.op_view_masked(str(out)))
+
+    def test_view_masked_redacts_before_truncating(self):
+        f = self.dir / "big.txt"
+        f.write_text("x" * 49990 + LONG)
+        self.assertNotIn(LONG[:8], srv.op_view_masked(str(f)))
+
+    def test_run_with_secrets_hides_short_and_escaped(self):
+        out = srv.op_run('echo "$P"; echo "$W"; printf %s "$W" | python3 -c '
+                         '"import json,sys; print(json.dumps(sys.stdin.read()))"',
+                         {"P": "SHORT_PW", "W": "WEIRD_PW"})
+        self.assertNoValues(out)
+        self.assertIn("[REDACTED:agentblind:SHORT_PW]", out)
+
+    def test_short_value_warns(self):
+        self.assertIn("shorter than", srv.store_secret("TINY", "abc123"))
+        self.assertEqual(srv.store_secret("LONG2", LONG + "x"), "")
+
+    def test_old_fingerprints_are_refreshed(self):
+        data = bk.load_index()
+        data["secrets"]["WEIRD_PW"].pop("fp_version")
+        data["secrets"]["WEIRD_PW"]["fps"] = data["secrets"]["WEIRD_PW"]["fps"][:1]
+        bk.save_index(data)
+        srv.require_value("WEIRD_PW")
+        meta = bk.load_index()["secrets"]["WEIRD_PW"]
+        self.assertEqual(meta["fp_version"], bk.FP_VERSION)
+        self.assertGreater(len(meta["fps"]), 1)
+
+
+class TestNoInPlaceInject(Base):
+    """H4: never fill a file in place."""
+
+    def test_refuses_in_place(self):
+        tpl = self.dir / "config.json"
+        tpl.write_text('{"k": "{{agentblind:LONG_KEY}}"}')
+        with self.assertRaises(srv.AgentBlindError):
+            srv.op_inject(str(tpl))
+        with self.assertRaises(srv.AgentBlindError):
+            srv.op_inject(str(tpl), str(tpl))
+        self.assertIn("{{agentblind:LONG_KEY}}", tpl.read_text())
+
+    def test_suffix_picks_output(self):
+        tpl = self.dir / "config.yaml.agentblind"
+        tpl.write_text("key: {{agentblind:LONG_KEY}}\n")
+        msg = srv.op_inject(str(tpl))
+        self.assertEqual((self.dir / "config.yaml").read_text(), f"key: {LONG}\n")
+        self.assertNotIn(LONG, msg)
+        self.assertIn("{{agentblind:LONG_KEY}}", tpl.read_text())
+
+    def test_explicit_output(self):
+        tpl = self.dir / "t.txt"
+        tpl.write_text("{{agentblind:LONG_KEY}}")
+        srv.op_inject(str(tpl), str(self.dir / "out.txt"))
+        self.assertEqual((self.dir / "out.txt").read_text(), LONG)
+
+
+class TestFailClosed(Base):
+    """H2: the prompt and read guards block when they fail."""
+
+    def test_hooks_json_blocks_on_failure(self):
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        for ev in ("UserPromptSubmit", "PreToolUse"):
+            for group in hooks[ev]:
+                for h in group["hooks"]:
+                    self.assertEqual(h.get("onFailure"), "block", ev)
+
+    def test_prompt_blocks_when_index_is_broken(self):
+        Path(HOME, "index.json").write_text('{"secrets": [], "salt": "zz"}')
+        code, out, err = hook("prompt", {"prompt": f"my key {LONG}"})
+        self.assertEqual(code, 0)
+        self.assertEqual(out["decision"], "block")
+        self.assertTrue(out["hookSpecificOutput"]["suppressOriginalPrompt"])
+        self.assertNotIn(LONG, json.dumps(out) + err)
+
+    def test_prompt_blocks_on_unreadable_input(self):
+        code, out, _ = hook("prompt", "not json")
+        self.assertEqual(out["decision"], "block")
+
+    def test_prompt_opt_out_still_works(self):
+        code, out, _ = hook("prompt", "not json", env={"AGENTBLIND_PROMPT_GUARD": "off"})
+        self.assertIsNone(out)
+
+    def test_pre_denies_on_unreadable_input(self):
+        code, out, _ = hook("pre", "[1, 2]")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_post_hides_output_when_check_crashes(self):
+        data = bk.load_index()
+        data["salt"] = "zz"  # not hex: redact() raises
+        bk.write_private(bk.index_path(), json.dumps(data))
+        code, out, err = hook("post", bash_event(f"key {LONG}"))
+        new = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertNotIn(LONG, json.dumps(out) + err)
+        self.assertEqual(set(new), {"stdout", "stderr", "interrupted", "isImage"})
+
+    def test_post_hides_huge_output(self):
+        code, out, _ = hook("post", bash_event("y" * 2_000_001))
+        self.assertIn("too large", out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+
+    @unittest.skipUnless(shutil.which("uv"), "needs uv")
+    def test_prompt_stores_and_blocks(self):
+        code, out, _ = hook("prompt", {"prompt": "OTHER_TOKEN=Zq9xV7mK2pL4wR8tY6uN"})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("OTHER_TOKEN", out["reason"])
+        self.assertEqual(srv.STORE.get("OTHER_TOKEN"), "Zq9xV7mK2pL4wR8tY6uN")
+
+
+class TestFailedCommandsAreRedacted(Base):
+    """H1: Bash commands are wrapped so a failing one still goes through PostToolUse."""
+
+    def wrapped(self, cmd: str) -> str:
+        code, out, _ = hook("pre", {"tool_name": "Bash", "cwd": str(self.dir),
+                                    "tool_input": {"command": cmd, "description": "d"}})
+        upd = out["hookSpecificOutput"]["updatedInput"]
+        self.assertEqual(upd["description"], "d")
+        return upd["command"]
+
+    def run_shell(self, shell: str, cmd: str):
+        return subprocess.run([shell, "-c", cmd], capture_output=True, text=True, timeout=30)
+
+    def test_wrapper_exits_zero_and_reports_code(self):
+        for shell in ("bash", "zsh", "sh"):
+            if not shutil.which(shell):
+                continue
+            for cmd, code in (("echo hi; exit 3", 3), ("false", 1), ("set -e; false; echo no", 1),
+                              ("echo ok # trailing comment", 0), ("cat <<EOF\nx\nEOF", 0)):
+                p = self.run_shell(shell, self.wrapped(cmd))
+                self.assertEqual(p.returncode, 0, (shell, cmd, p.stderr))
+                if code:
+                    self.assertIn(f"[exit code {code}]", p.stderr, (shell, cmd))
+                else:
+                    self.assertNotIn("[exit code", p.stderr, (shell, cmd))
+
+    def test_not_wrapped_twice_or_when_off(self):
+        once = self.wrapped("ls")
+        code, out, _ = hook("pre", {"tool_name": "Bash", "tool_input": {"command": once}})
+        self.assertIsNone(out)
+        code, out, _ = hook("pre", {"tool_name": "Bash", "tool_input": {"command": "ls"}},
+                            env={"AGENTBLIND_SAFE_EXIT": "off"})
+        self.assertIsNone(out)
+
+    def test_not_wrapped_without_secrets(self):
+        shutil.rmtree(HOME)
+        code, out, _ = hook("pre", {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        self.assertIsNone(out)
+
+    def test_denied_commands_stay_denied(self):
+        code, out, _ = hook("pre", {"tool_name": "Bash", "tool_input": {"command": "printenv"}})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
+if __name__ == "__main__":
+    unittest.main()

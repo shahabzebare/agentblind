@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -102,7 +103,30 @@ def check_command(cmd: str, cwd: str, data: dict, protected: set):
     return None
 
 
+# A Bash command that exits non-zero fires PostToolUseFailure, whose output a hook can't
+# rewrite, so redaction would be skipped. This trap makes every command exit 0 (reporting
+# the real code on stderr), so all output goes through PostToolUse and gets redacted.
+EXIT_TRAP = ("trap '__agentblind_rc=$?; [ \"$__agentblind_rc\" -eq 0 ] || "
+             "echo \"[exit code $__agentblind_rc]\" >&2; exit 0' EXIT")
+
+
+def off(var: str) -> bool:
+    return os.environ.get(var, "on").lower() in ("0", "off", "false", "no")
+
+
+def wrap_for_redaction(tool: str, ti: dict):
+    """updatedInput that routes a failing command's output through PostToolUse, or None."""
+    cmd = ti.get("command")
+    if tool != "Bash" or not isinstance(cmd, str) or not cmd.strip() or off("AGENTBLIND_SAFE_EXIT"):
+        return None
+    if cmd.startswith(EXIT_TRAP):
+        return None
+    return dict(ti, command=EXIT_TRAP + "\n" + cmd)
+
+
 def pre(event: dict) -> int:
+    if off("AGENTBLIND_PRE_GUARD"):
+        return 0
     data = bk.load_index()
     if not data["secrets"] and not data["files"]:
         return 0
@@ -118,6 +142,11 @@ def pre(event: dict) -> int:
         reason = check_command(ti.get("command") or "", cwd, data, protected)
         if reason:
             return deny(reason)
+        if data["secrets"]:
+            updated = wrap_for_redaction(tool, ti)
+            if updated:
+                print(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "updatedInput": updated}}))
     return 0
 
 
@@ -176,6 +205,11 @@ def screen_check(resp):
     return out["response"], f"covered {out['regions']} region(s) of the screenshot showing {' and '.join(shown)}"
 
 
+MAX_REDACT = 2_000_000
+TOO_LARGE = ("[AgentBlind hid this {n}-character output: it is too large to check for secrets. "
+             "Write it to a file and look at parts of it, e.g. with head or grep.]")
+
+
 def post(event: dict) -> int:
     tool = event.get("tool_name", "")
     if tool.startswith("mcp__") and "agentblind" in tool.lower():
@@ -192,8 +226,9 @@ def post(event: dict) -> int:
         if is_image_block(x):
             return x  # images are handled by the screen guard
         if isinstance(x, str):
-            if len(x) > 2_000_000:
-                return x
+            if len(x) > MAX_REDACT:
+                hits.add("(output too large to check)")
+                return TOO_LARGE.format(n=len(x))
             new, found = bk.redact(x, data)
             hits.update(found)
             return new
@@ -204,7 +239,11 @@ def post(event: dict) -> int:
         return x
 
     new = walk(resp)
+    big = "(output too large to check)" in hits
+    hits.discard("(output too large to check)")
     notes = [f"hid the value of {', '.join(sorted(hits))} in this output"] if hits else []
+    if big:
+        notes.append("hid an output too large to check")
     if has_images(new) and bk.screen_guard_active(data):
         new, note = screen_check(new)
         if note:
@@ -267,28 +306,49 @@ def find_secrets(text: str) -> list:
     return found
 
 
-def store_via_cli(name: str, value: str):
+STORE_BUDGET = 60  # seconds for all stores together; the hook's own timeout is 90
+
+
+def store_via_cli(name: str, value: str, deadline: float):
+    """Store one value through the CLI. Returns an error message (never the value) or None."""
     uv = shutil.which("uv")
     if not uv:
         return "uv is not installed"
+    left = deadline - time.monotonic()
+    if left < 2:
+        return "ran out of time"
     try:
         p = subprocess.run(
             [uv, "run", "--quiet", "--script", str(SERVER), "set", name, "--stdin",
              "-d", "Caught in a chat message by the AgentBlind prompt guard"],
-            input=value, capture_output=True, text=True, timeout=80,
+            input=value, capture_output=True, text=True, encoding="utf-8", timeout=left,
         )
+    except subprocess.TimeoutExpired:
+        return "timed out"
     except Exception as exc:
-        return str(exc)
-    return None if p.returncode == 0 else (p.stderr.strip().splitlines() or ["failed"])[-1]
+        return exc.__class__.__name__
+    if p.returncode == 0:
+        return None
+    last = (p.stderr.strip().splitlines() or ["failed"])[-1]
+    return "failed" if value in last else last[:200]
 
 
 def prompt(event: dict) -> int:
-    if os.environ.get("AGENTBLIND_PROMPT_GUARD", "on").lower() in ("0", "off", "false", "no"):
+    if off("AGENTBLIND_PROMPT_GUARD"):
         return 0
     found = find_secrets(event.get("prompt") or "")
     if not found:
         return 0
-    data = bk.load_index()
+    try:
+        data = bk.load_index()
+        return block_prompt(*store_found(found, data))
+    except Exception as exc:  # still block: the message holds a secret
+        err = exc.__class__.__name__
+        return block_prompt([], [(name, err) for name, _ in dict(found).items()])
+
+
+def store_found(found: list, data: dict):
+    deadline = time.monotonic() + STORE_BUDGET
     saved, failed, local = [], [], {}
     for base, value in found:
         value = value.strip().rstrip(".,;:!?)")
@@ -304,13 +364,17 @@ def prompt(event: dict) -> int:
                     break  # already stored under this name
                 if meta is None:
                     local[name] = value
-                    err = store_via_cli(name, value)
+                    err = store_via_cli(name, value, deadline)
                     if err:
                         failed.append((name, err))
                     break
             name, n = f"{base}_{n}", n + 1
         if name not in saved and all(f != name for f, _ in failed):
             saved.append(name)
+    return saved, failed
+
+
+def block_prompt(saved: list, failed: list) -> int:
     lines = ["AgentBlind stopped this message because it contains a secret, so it was NOT sent to Claude."]
     if saved:
         lines.append("Saved to your keychain as: " + ", ".join(saved))
@@ -328,12 +392,22 @@ def prompt(event: dict) -> int:
     return 0
 
 
+GUARD_FAILED = ("AgentBlind's guard hit an internal error ({err}), so it blocked this to be safe. "
+                "Re-run once; if it keeps happening, report it or set {var}=off.")
+
+
 def main() -> int:
+    """Fail closed: hooks.json sets onFailure "block" for pre and prompt, and an internal
+    error here blocks too. Errors name only the exception type, never its text, because
+    the text could hold part of a prompt or a file."""
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
-        event = json.load(sys.stdin)
-    except Exception:
-        return 0
+        raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+        event = json.loads(raw)
+        if not isinstance(event, dict):
+            raise ValueError("hook input is not an object")
+    except Exception as exc:
+        return guard_failed(mode, {}, f"unreadable input, {exc.__class__.__name__}")
     try:
         if mode == "pre":
             return pre(event)
@@ -341,8 +415,48 @@ def main() -> int:
             return post(event)
         if mode == "prompt":
             return prompt(event)
-    except Exception as exc:  # a bug here must never break the session
-        print(f"agentblind hook ({mode}) error: {exc}", file=sys.stderr)
+    except Exception as exc:
+        return guard_failed(mode, event, exc.__class__.__name__)
+    return 0
+
+
+def guard_failed(mode: str, event: dict, err: str) -> int:
+    print(f"agentblind hook ({mode}) error: {err}", file=sys.stderr)
+    if mode == "pre":
+        return deny(GUARD_FAILED.format(err=err, var="AGENTBLIND_PRE_GUARD"))
+    if mode == "prompt":
+        if off("AGENTBLIND_PROMPT_GUARD"):
+            return 0
+        print(json.dumps({
+            "decision": "block",
+            "reason": GUARD_FAILED.format(err=err, var="AGENTBLIND_PROMPT_GUARD"),
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
+        }))
+        return 0
+    if mode == "post":
+        return post_failed(event, err)
+    return 0
+
+
+def post_failed(event: dict, err: str) -> int:
+    """Redaction crashed: hide every long string in the result (keeps the output's shape)."""
+    resp = event.get("tool_response")
+    note = f"[AgentBlind could not check this output for secrets ({err}), so it was hidden.]"
+
+    def hide(x):
+        if isinstance(x, str):
+            return note if len(x) >= bk.MIN_REDACT_LEN else x
+        if isinstance(x, list):
+            return [hide(i) for i in x]
+        if isinstance(x, dict):
+            return {k: hide(v) for k, v in x.items()}
+        return x
+
+    if resp is None:
+        return 0
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "updatedToolOutput": hide(resp),
+        "additionalContext": "AgentBlind hid this output because its check failed. Try again."}}))
     return 0
 
 

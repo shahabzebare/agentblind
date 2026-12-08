@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-08, v0.2.0. Author: Shahab Zebari.
+Status as of 2026-12-08, v0.3.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -17,8 +17,10 @@ only ever handling a secret's **name**.
 3. Defence in depth against *accidents*, not a sandbox against a hostile agent: prevent
    (tools), block (PreToolUse), hide (PostToolUse, screen guard), intercept
    (UserPromptSubmit).
-4. Fail closed where it's cheap: if the screen check can't run, the screenshot is replaced
-   with a notice.
+4. Fail closed: the prompt and read guards block when they fail (`onFailure: "block"`,
+   plus an internal-error path that blocks), output redaction hides an output it can't
+   check, and if the screen check can't run, the screenshot is replaced with a notice.
+   Hook errors name only the exception type, never its text.
 
 ## Layout
 
@@ -28,14 +30,18 @@ only ever handling a secret's **name**.
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
-| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | exec form via `uv run --script` |
+| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | exec form via `uv run --script`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
+| `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; one test needs uv |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
 
 ## Data (`~/.agentblind/index.json`, mode 600, never holds values)
 
 - `secrets.NAME`: description, created, updated, `fps` (keyed BLAKE2b fingerprints: 6-char
-  prefix and full value, for raw, base64, base64 with a trailing newline, and URL-encoded forms)
+  prefix and full value, for raw, base64, base64 with a trailing newline, URL-encoded,
+  JSON-escaped, dotenv-escaped and shell-quoted forms; forms under 8 characters are skipped),
+  `fp_version` (fingerprints from an older version are refreshed the next time the server
+  reads the value)
 - `salt`: per-install key for the fingerprints
 - `files`: files AgentBlind wrote secrets into (protected from Read/cat)
 - `env_vars`: variable names AgentBlind wrote (protected from echo/printenv)
@@ -45,9 +51,12 @@ only ever handling a secret's **name**.
 
 `list_secrets`, `request_secret` (native hidden dialog: osascript, PowerShell
 Get-Credential, or zenity/kdialog; otherwise it returns a CLI command for the user),
-`write_env` (upserts lines, keeps CRLF and file mode, warns if not gitignored),
-`inject_template` (`{{agentblind:NAME}}`, optional JSON escaping), `run_with_secrets`
-(env vars and/or a stdin secret, output redacted, stdin closed otherwise), `view_masked`,
+`write_env` (upserts lines, keeps CRLF and file mode, warns if not gitignored; `plain` sets
+non-secret lines so the agent never edits the file), `inject_template`
+(`{{agentblind:NAME}}`, optional JSON escaping; always to a separate output file:
+`X.agentblind` goes to `X`, otherwise `output_path` is required), `run_with_secrets`
+(env vars and/or a stdin secret, output redacted, stdin closed otherwise), `view_masked`
+(redacts the whole file before truncating),
 `copy_secret` (auto-clear), `paste_secret` (clipboard + Cmd/Ctrl+V, clipboard restored),
 `delete_secret`.
 
@@ -58,10 +67,15 @@ Get-Credential, or zenity/kdialog; otherwise it returns a CLI command for the us
   and tells the user the stored name. Opt out with `AGENTBLIND_PROMPT_GUARD=off`.
 - **pre:** denies reads of protected files (including a bare name after `cd`, and globs),
   clipboard reads, keychain reads, env dumps, and printing managed or secret-looking
-  variables (`*_KEY|TOKEN|SECRET|PASSWORD`).
+  variables (`*_KEY|TOKEN|SECRET|PASSWORD`). While secrets are stored, it rewrites every
+  allowed Bash command (`updatedInput`) to start with an EXIT trap that makes it exit 0 and
+  print `[exit code N]` on stderr when it failed (`AGENTBLIND_SAFE_EXIT=off` to disable).
 - **post:** fingerprint-redacts every string in any tool result via `updatedToolOutput`.
-  When the result has images and the screen guard is active, it hands them to
-  `screen_guard.py`.
+  A string over 2 MB is replaced with a notice; if redaction crashes, every string of 8+
+  characters is replaced, keeping the output's shape. When the result has images and the
+  screen guard is active, it hands them to `screen_guard.py`.
+- **AgentBlind's own tools** (`view_masked`, `run_with_secrets`) load every stored value and
+  replace each form of it down to 4 characters, so short values are hidden there too.
 - **screen guard:** RapidOCR reads each image. Wide or low-confidence lines are re-read in
   overlapping chunks, because the recogniser drops very wide lines. A line is covered when
   it fuzzily matches a watched secret (confusable-normalised: O/0, I/l/1, S/5...; partial
@@ -82,8 +96,28 @@ Get-Credential, or zenity/kdialog; otherwise it returns a CLI command for the us
   better (see roadmap).
 - **Whole-line covering:** simpler and safer than per-word boxes, and the label tells the
   agent why.
+- **Exit trap on Bash commands (v0.3.0):** a command that exits non-zero fires
+  `PostToolUseFailure`, which can't rewrite output, so its output would reach the model
+  unredacted. Making every command exit 0 sends all output through `PostToolUse`. Plugin
+  hooks may change Bash input without auto mode's "changed after review" denial. Cost: Claude
+  sees `[exit code N]` instead of a failed call, and a failed command's `cd` now carries over.
+- **No in-place injection (v0.3.0):** Claude Code shows the model files it wrote or read
+  when they change on disk, and re-reads up to five recent ones after compaction. Neither
+  passes through PostToolUse, so a template Claude wrote must never become the file that
+  holds the values.
+- **Short values only in AgentBlind's own tools:** fingerprinting values under 8 characters
+  would make them cheap to brute-force from `index.json` and would cause false matches in
+  ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.3.0: `tests/test_agentblind.py` (23 tests: escaped and short values, no in-place
+injection, fail-closed prompt/pre/post, the Bash exit trap under bash and dash).
+`claude plugin validate` passes. Not yet run in a live Claude Code session: the exit trap
+(check it doesn't add permission prompts for allow-listed commands), `onFailure`, and
+what the changed-file note shows.
+
+v0.2.0:
 
 All 9 tools, with a check after each that no value leaked. Native dialog (zenity, typed by
 xdotool). Clipboard copy and auto-clear. Paste into a real GTK app with the clipboard
@@ -96,11 +130,16 @@ grab. Fail-closed path. `claude plugin validate` passes.
 
 macOS and Windows dialogs, keychain prompts and paste keystrokes. A live Claude Code
 session, including whether `updatedToolOutput` replaces computer-use screenshot images.
-Windows PowerShell credential-prompt edge cases.
+Windows PowerShell credential-prompt edge cases. Whether the v0.3.0 exit trap changes how
+Claude Code's permission rules match allow-listed Bash commands.
 
 ## Known limits
 
-A deliberately adversarial agent can bypass the pattern guards. Per Claude Code's docs,
+A deliberately adversarial agent can bypass the pattern guards. Failed PowerShell commands
+and error results from other MCP servers still skip redaction (`PostToolUseFailure` can't
+rewrite output). Values under 8 characters are not redacted by the hooks. If the agent
+wrote or read a file earlier in a session and a secret is later put into that same file,
+Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records
 original tool output. OCR can miss text it can't detect. Clipboard-history apps may record
 copies. The file fallback store is plaintext.
@@ -111,6 +150,6 @@ copies. The file fallback store is plaintext.
 2. macOS Vision OCR engine (no 500 MB download, faster), keeping RapidOCR as the fallback.
 3. Before `paste_secret`, detect whether the focused field is a secure field (macOS AX,
    Windows UIA) and tell the agent.
-4. Portable test suite in `tests/` + GitHub Actions (Linux with Xvfb, macOS).
+4. Grow `tests/` (started in v0.3.0) and add GitHub Actions (Linux with Xvfb, macOS).
 5. Publish: GitHub marketplace, MCP registry listing, optional PyPI package `agentblind`.
 6. Windows live test and polish.

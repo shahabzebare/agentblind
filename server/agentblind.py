@@ -127,7 +127,15 @@ def validate_name(name: str) -> str:
     return name
 
 
-def store_secret(name: str, value: str, description: str = "") -> None:
+def short_warning(name: str, value: str) -> str:
+    if len(value) >= bk.MIN_REDACT_LEN:
+        return ""
+    return (f"Note: {name} is shorter than {bk.MIN_REDACT_LEN} characters, so the Claude Code "
+            "hooks can't hide it in ordinary tool output. AgentBlind's own tools still do.")
+
+
+def store_secret(name: str, value: str, description: str = "") -> str:
+    """Store a value and its fingerprints. Returns a warning (never the value) or ""."""
     validate_name(name)
     value = value.strip()
     if not value:
@@ -140,7 +148,22 @@ def store_secret(name: str, value: str, description: str = "") -> None:
     meta.setdefault("created", now)
     meta["updated"] = now
     meta["fps"] = bk.fingerprints(data, value)
+    meta["fp_version"] = bk.FP_VERSION
     data["secrets"][name] = meta
+    bk.save_index(data)
+    return short_warning(name, value)
+
+
+def refresh_fingerprints(values: dict) -> None:
+    """Re-fingerprint secrets stored by an older version (new escaped forms)."""
+    data = bk.load_index()
+    stale = [n for n in values
+             if n in data["secrets"] and data["secrets"][n].get("fp_version") != bk.FP_VERSION]
+    if not stale:
+        return
+    for n in stale:
+        data["secrets"][n]["fps"] = bk.fingerprints(data, values[n])
+        data["secrets"][n]["fp_version"] = bk.FP_VERSION
     bk.save_index(data)
 
 
@@ -152,7 +175,22 @@ def require_value(name: str) -> str:
             f"No secret named {name}. Call request_secret to ask the user for it "
             "(list_secrets shows what exists)."
         )
+    refresh_fingerprints({name: value})
     return value
+
+
+def all_values() -> dict:
+    """Every stored value, for exact redaction inside AgentBlind's own tools."""
+    out = {}
+    for name in bk.load_index()["secrets"]:
+        try:
+            value = STORE.get(name)
+        except Exception:
+            value = None
+        if value:
+            out[name] = value
+    refresh_fingerprints(out)
+    return out
 
 
 def delete_secret(name: str) -> bool:
@@ -164,14 +202,19 @@ def delete_secret(name: str) -> bool:
     return existed
 
 
+EXACT_MIN = 4  # AgentBlind's own tools hide values down to this length (the hooks: 8)
+
+
 def redact_known(text: str, values: dict) -> str:
-    """Redact specific secrets we hold in memory, then anything else we know of."""
+    """Redact the secrets we hold in memory (every form, short ones too), then
+    anything else the fingerprints know of."""
     if not text:
         return text
     pairs = []
     for name, value in values.items():
-        for v in bk.variants(value):
-            pairs.append((v, name))
+        for v in bk.forms(value):
+            if len(v) >= EXACT_MIN:
+                pairs.append((v, name))
     for v, name in sorted(pairs, key=lambda p: -len(p[0])):
         text = text.replace(v, bk.placeholder(name))
     text, _ = bk.redact(text, bk.load_index())
@@ -417,17 +460,7 @@ def git_warning(path: Path) -> str:
     return ""
 
 
-_SAFE_RAW = re.compile(r"^[A-Za-z0-9_\-./:+@%,~^]+$")
 _ENV_LINE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.]*)\s*=")
-
-
-def dotenv_value(v: str) -> str:
-    if _SAFE_RAW.match(v):
-        return v
-    if "'" not in v and "\n" not in v:
-        return f"'{v}'"
-    esc = v.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("\n", "\\n")
-    return f'"{esc}"'
 
 
 # ============================================================== operations
@@ -465,17 +498,27 @@ def op_request(name: str, description: str = "", overwrite: bool = False) -> str
         return f"The user cancelled the dialog; {name} was not stored."
     if not value.strip():
         return f"The user submitted an empty value; {name} was not stored."
-    store_secret(name, value, description)
-    return f"Stored {name} in {STORE.backend.split(' (')[0]}. You can now use it by name."
+    warn = store_secret(name, value, description)
+    return (f"Stored {name} in {STORE.backend.split(' (')[0]}. You can now use it by name."
+            + (f" {warn}" if warn else ""))
 
 
-def op_write_env(file: str, mapping: dict, create: bool = True) -> str:
-    if not mapping:
+def op_write_env(file: str, mapping: dict, create: bool = True, plain: Optional[dict] = None) -> str:
+    mapping = mapping or {}
+    plain = plain or {}
+    if not mapping and not plain:
         raise AgentBlindError("mapping is empty. Give {\"ENV_VAR\": \"SECRET_NAME\"}.")
-    for var in mapping:
+    for var in list(mapping) + list(plain):
         if not bk.ENV_VAR_RE.match(var):
             raise AgentBlindError(f"Invalid environment variable name {var!r}.")
+    both = set(mapping) & set(plain)
+    if both:
+        raise AgentBlindError(f"{', '.join(sorted(both))} is in both mapping and plain.")
     values = {var: require_value(name) for var, name in mapping.items()}
+    for var, val in plain.items():
+        if not isinstance(val, str) or "\n" in val or "\r" in val:
+            raise AgentBlindError(f"plain value for {var} must be a single-line string.")
+        values[var] = val
     path = resolve_path(file)
     if path.exists():
         with path.open("r", encoding="utf-8", newline="") as fh:
@@ -492,29 +535,45 @@ def op_write_env(file: str, mapping: dict, create: bool = True) -> str:
         if m and m.group(2) in values:
             var = m.group(2)
             ending = line[len(line.rstrip("\r\n")):]
-            lines[i] = f"{m.group(1)}{var}={dotenv_value(values[var])}{ending}"
+            lines[i] = f"{m.group(1)}{var}={bk.dotenv_value(values[var])}{ending}"
             if var not in done:
                 done.append(var)
     added = [v for v in values if v not in done]
     if added:
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
-        lines += [f"{var}={dotenv_value(values[var])}\n" for var in added]
+        lines += [f"{var}={bk.dotenv_value(values[var])}\n" for var in added]
     write_file(path, "".join(lines))
 
     data = bk.load_index()
     bk.record_file(data, path)
-    bk.record_env_vars(data, values.keys())
+    bk.record_env_vars(data, mapping.keys())
     bk.save_index(data)
-    parts = [f"{var}={bk.placeholder(mapping[var])}" for var in values]
+    parts = [f"{var}={bk.placeholder(mapping[var])}" if var in mapping else f"{var}=(plain)"
+             for var in values]
     summary = f"Wrote {path}: " + ", ".join(parts)
     summary += f" ({len(done)} updated, {len(added)} added)."
     return summary + git_warning(path)
 
 
+TEMPLATE_SUFFIX = ".agentblind"
+IN_PLACE = ("AgentBlind no longer fills a template in place: Claude Code shows the model files it "
+            "wrote or read when they change on disk, which would expose the values. ")
+
+
 def op_inject(template_path: str, output_path: str = "", escape: str = "none") -> str:
     src = resolve_path(template_path)
-    dst = resolve_path(output_path) if output_path else src
+    if output_path:
+        dst = resolve_path(output_path)
+    elif src.name.endswith(TEMPLATE_SUFFIX) and len(src.name) > len(TEMPLATE_SUFFIX):
+        dst = src.with_name(src.name[: -len(TEMPLATE_SUFFIX)])
+    else:
+        raise AgentBlindError(
+            IN_PLACE + "Give output_path (a file you have not opened or written in this "
+            f"session), or name the template like config.json{TEMPLATE_SUFFIX} so the output "
+            "goes to config.json.")
+    if dst == src:
+        raise AgentBlindError(IN_PLACE + "output_path must be a different file from the template.")
     if not src.exists():
         raise AgentBlindError(f"Template {src} does not exist.")
     with src.open("r", encoding="utf-8", newline="") as fh:
@@ -534,8 +593,9 @@ def op_inject(template_path: str, output_path: str = "", escape: str = "none") -
     data = bk.load_index()
     bk.record_file(data, dst)
     bk.save_index(data)
-    where = "in place (the placeholders are gone from that file now)" if dst == src else f"to {dst}"
-    return f"Injected {', '.join(names)} {where}." + git_warning(dst)
+    return (f"Injected {', '.join(names)} to {dst}. Don't open, edit or write that file yourself; "
+            "change the template and inject again, and check it with view_masked."
+            + git_warning(dst))
 
 
 def op_run(command: str, env: Optional[dict] = None, stdin_secret: str = "",
@@ -566,8 +626,10 @@ def op_run(command: str, env: Optional[dict] = None, stdin_secret: str = "",
             return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
         code, out, err = f"timeout after {timeout_seconds}s", _s(exc.stdout), _s(exc.stderr)
 
+    known = {**all_values(), **used}
+
     def clip(s):
-        s = redact_known(s, used)
+        s = redact_known(s, known)
         return s if len(s) <= MAX_OUTPUT else s[:MAX_OUTPUT] + f"\n... [{len(s) - MAX_OUTPUT} more chars]"
 
     return f"exit code: {code}\n--- stdout ---\n{clip(out)}\n--- stderr ---\n{clip(err)}"
@@ -577,10 +639,10 @@ def op_view_masked(path: str, max_chars: int = 50000) -> str:
     p = resolve_path(path)
     if not p.exists():
         raise AgentBlindError(f"{p} does not exist.")
-    text = p.read_text("utf-8", errors="replace")
-    truncated = len(text) > max_chars
-    text, _ = bk.redact(text[:max_chars], bk.load_index())
+    text = redact_known(p.read_text("utf-8", errors="replace"), all_values())
     text = bk.mask_secret_looking(text)
+    truncated = len(text) > max_chars
+    text = text[:max_chars]
     return f"{p} (secrets masked)\n" + text + ("\n... [truncated]" if truncated else "")
 
 
@@ -672,18 +734,23 @@ def serve() -> None:
         return await threaded(op_request, name, description, overwrite)
 
     @mcp.tool()
-    def write_env(file: str, mapping: dict[str, str], create: bool = True) -> str:
+    def write_env(file: str, mapping: dict[str, str], create: bool = True,
+                  plain: Optional[dict[str, str]] = None) -> str:
         """Set variables in a dotenv file (.env, .env.local, ...) from stored secrets.
         `mapping` is {"ENV_VAR": "SECRET_NAME"}, e.g. {"OPENAI_API_KEY": "OPENAI_API_KEY"}.
-        Existing lines are updated in place, others appended. Prefer an absolute path."""
-        return op_write_env(file, mapping, create)
+        `plain` sets ordinary non-secret values ({"APP_ENV": "local"}) in the same file, so
+        you never need to Write or Edit a file that holds secrets. Existing lines are updated
+        in place, others appended. Let this tool create the file. Prefer an absolute path."""
+        return op_write_env(file, mapping, create, plain)
 
     @mcp.tool()
     def inject_template(template_path: str, output_path: str = "", escape: str = "none") -> str:
-        """Fill {{agentblind:NAME}} placeholders in a file with secret values. Write the template
-        yourself (any format: JSON, YAML, TOML, PHP...), then call this. Leave output_path empty
-        to replace in place, or give a separate output so the template can be committed.
-        escape='json' escapes values for JSON strings."""
+        """Fill {{agentblind:NAME}} placeholders from a template into a separate output file.
+        Write the template yourself (any format: JSON, YAML, TOML, PHP...) as e.g.
+        config.json.agentblind, then call this: the output goes to config.json. Or give
+        output_path: a file you have not opened or written in this session. Never fills in
+        place, and never Read/Edit/Write the output yourself. escape='json' escapes values
+        for JSON strings."""
         return op_inject(template_path, output_path, escape)
 
     @mcp.tool()
@@ -753,7 +820,7 @@ def main(argv=None) -> int:
             serve()
         elif a.cmd == "set":
             if a.stdin:
-                value = sys.stdin.read()
+                value = sys.stdin.buffer.read().decode("utf-8")
             elif a.dialog:
                 value = ask_hidden(a.name, a.description)
                 if value is None:
@@ -761,9 +828,11 @@ def main(argv=None) -> int:
                     return 1
             else:
                 value = getpass.getpass(f"Value for {a.name} (hidden): ")
-            store_secret(a.name, value, a.description)
+            warn = store_secret(a.name, value, a.description)
             STORE._keyring()
             print(f"Stored {a.name} in {STORE.backend}.")
+            if warn:
+                print(warn, file=sys.stderr)
         elif a.cmd == "list":
             print(op_list())
         elif a.cmd == "delete":
