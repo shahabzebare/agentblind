@@ -28,20 +28,7 @@ ok_python() {
     "$@" -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1
 }
 
-find_uv() {
-    for c in "$(command -v uv 2>/dev/null)" \
-             "${UV_INSTALL_DIR:+$UV_INSTALL_DIR/uv}" \
-             "${XDG_BIN_HOME:+$XDG_BIN_HOME/uv}" \
-             "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" \
-             /opt/homebrew/bin/uv /usr/local/bin/uv /usr/bin/uv \
-             "$HOME/.local/bin/uv.exe" "$HOME/.cargo/bin/uv.exe"; do
-        if [ -n "$c" ] && [ -x "$c" ]; then
-            printf '%s\n' "$c"
-            return 0
-        fi
-    done
-    return 1
-}
+. "$here/../lib/find-uv.sh"
 
 run_with() {
     # Let guard.py find uv even when it is not on PATH (it stores keys and runs the

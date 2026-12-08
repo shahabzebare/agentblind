@@ -332,6 +332,54 @@ class TestLauncher(Base):
             os.environ.update(old)
 
 
+RUN_SERVER = ROOT / "server" / "run-server"
+FIXED_UV = ("/opt/homebrew/bin/uv", "/usr/local/bin/uv", "/usr/bin/uv")
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs sh")
+class TestServerLauncher(unittest.TestCase):
+    """The MCP server must start when uv isn't on Claude Code's PATH."""
+
+    def env_without_uv_on_path(self, home: Path) -> dict:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AGENTBLIND_UV", "UV_INSTALL_DIR", "XDG_BIN_HOME")}
+        uv = shutil.which("uv")
+        if uv and "UV_CACHE_DIR" not in env:  # reuse the real cache under the fake HOME
+            env["UV_CACHE_DIR"] = subprocess.run([uv, "cache", "dir"], capture_output=True,
+                                                 text=True).stdout.strip()
+        env.update(PATH="/usr/bin:/bin", HOME=str(home), AGENTBLIND_HOME=HOME)
+        return env
+
+    def test_plugin_json_uses_the_launcher(self):
+        manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        server = manifest["mcpServers"]["agentblind"]
+        self.assertEqual(server["command"], "${CLAUDE_PLUGIN_ROOT}/server/run-server")
+        self.assertTrue(os.access(RUN_SERVER, os.X_OK), "run-server must be executable")
+        self.assertTrue((ROOT / "server" / "run-server.cmd").exists())
+
+    def test_finds_uv_outside_path(self):
+        uv = shutil.which("uv")
+        if not uv:
+            self.skipTest("needs uv")
+        home = Path(tempfile.mkdtemp(prefix="agentblind-home-"))
+        (home / ".local" / "bin").mkdir(parents=True)
+        (home / ".local" / "bin" / "uv").symlink_to(uv)
+        p = subprocess.run([str(RUN_SERVER), "list"], capture_output=True, text=True,
+                           env=self.env_without_uv_on_path(home), timeout=600)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Storage:", p.stdout)
+
+    def test_clear_error_without_uv(self):
+        if any(os.path.exists(u) for u in FIXED_UV):
+            self.skipTest("uv is installed in a fixed location on this machine")
+        home = Path(tempfile.mkdtemp(prefix="agentblind-home-"))
+        p = subprocess.run([str(RUN_SERVER), "serve"], capture_output=True, text=True,
+                           env=self.env_without_uv_on_path(home), stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual(p.returncode, 127)
+        self.assertIn("uv was not found", p.stderr)
+        self.assertEqual(p.stdout, "")  # stdout is the MCP channel
+
+
 @unittest.skipUnless(hasattr(sys, "stdlib_module_names"), "needs Python 3.10+")
 class TestStdlibOnly(unittest.TestCase):
     """hooks/guard.py and lib/ run with plain python3, so they may import only the stdlib."""

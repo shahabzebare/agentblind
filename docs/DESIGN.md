@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-08, v0.3.1. Author: Shahab Zebari.
+Status as of 2026-12-08, v0.3.2. Author: Shahab Zebari.
 
 ## Problem
 
@@ -28,6 +28,8 @@ only ever handling a secret's **name**.
 | Path | Role | Deps |
 | --- | --- | --- |
 | `server/agentblind.py` | MCP server (`serve`) + CLI (`set`, `list`, `copy`, `rename`, `delete`, `doctor`, `screen-test`) | uv script: `mcp>=1.2,<2`, `keyring`, `pyperclip` |
+| `server/run-server`, `server/run-server.cmd` | What `plugin.json` starts: find uv (as below) and exec `uv run --script agentblind.py serve`; without uv, print `uv was not found` to stderr and exit 127 (stdout stays clean for MCP) | POSIX `sh` / Windows `cmd` |
+| `lib/find-uv.sh` | The uv search shared by the two POSIX launchers: `AGENTBLIND_UV`, PATH, `UV_INSTALL_DIR`, `XDG_BIN_HOME`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`. `find_uv()` in `agentblind_common.py` and `run-server.cmd` mirror it | POSIX `sh` |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
@@ -112,6 +114,12 @@ non-secret lines so the agent never edits the file), `inject_template`
   message (`systemMessage`) and blocks only messages that match an obvious key pattern
   (plain `grep`); pre and post let the call through. `lib.find_uv()` does the same uv
   search for the prompt guard's storing and the screen guard.
+- **Server launcher (v0.3.2):** v0.3.1 still started the MCP server with a bare `uv`, so on
+  the same Macs the server failed to connect. `plugin.json` now runs `server/run-server`,
+  which uses the same uv search. A plugin MCP entry can't vary by OS, so the command is an
+  extensionless path: POSIX runs the script by its shebang (git keeps the exec bit), and
+  on Windows the path is expected to resolve to `run-server.cmd` the way Node's
+  cross-spawn resolves `PATHEXT`. That Windows path is untested.
 - **No in-place injection (v0.3.0):** Claude Code shows the model files it wrote or read
   when they change on disk, and re-reads up to five recent ones after compaction. Neither
   passes through PostToolUse, so a template Claude wrote must never become the file that
@@ -121,6 +129,11 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.3.2: 34 tests, adding the server launcher: `plugin.json` points at it, it starts the
+server with uv only in a fake `~/.local/bin`, and without uv it exits 127 with a clear
+stderr message and nothing on stdout. Also checked by hand: an MCP client connected through
+the launcher with uv off `PATH` and listed all 9 tools.
 
 v0.3.1: 31 tests, adding the launcher: runs guard.py with Python, finds uv outside
 `PATH`, passes a broken guard's exit code through, warns without an interpreter and still

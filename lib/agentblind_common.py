@@ -57,7 +57,8 @@ def ensure_home() -> Path:
 
 def find_uv():
     """Path to uv, or None. Looks beyond PATH: Claude Code started from the Dock or
-    Start menu often has a PATH without ~/.local/bin, where uv installs."""
+    Start menu often has a PATH without ~/.local/bin, where uv installs. Keep in step
+    with lib/find-uv.sh and server/run-server.cmd."""
     exe = "uv.exe" if os.name == "nt" else "uv"
     hm = Path.home()
     candidates = [os.environ.get("AGENTBLIND_UV"), shutil.which("uv")]
@@ -66,6 +67,8 @@ def find_uv():
             candidates.append(os.path.join(os.environ[env], exe))
     candidates += [str(hm / ".local" / "bin" / exe), str(hm / ".cargo" / "bin" / exe),
                    "/opt/homebrew/bin/uv", "/usr/local/bin/uv", "/usr/bin/uv"]
+    if os.environ.get("LOCALAPPDATA"):  # winget
+        candidates.append(os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "WinGet", "Links", exe))
     for c in candidates:
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
