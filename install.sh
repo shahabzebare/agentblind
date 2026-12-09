@@ -73,7 +73,14 @@ if ! uv=$(find_uv); then
             exit 1
         fi
     fi
-    download https://astral.sh/uv/install.sh | sh
+    uv_installer=$(mktemp)
+    if ! download https://astral.sh/uv/install.sh >"$uv_installer"; then
+        rm -f "$uv_installer"
+        echo "AgentBlind: couldn't download uv's installer. Install uv yourself: https://docs.astral.sh/uv/getting-started/installation/" >&2
+        exit 1
+    fi
+    sh "$uv_installer" || { rm -f "$uv_installer"; echo "AgentBlind: uv's installer failed." >&2; exit 1; }
+    rm -f "$uv_installer"
     uv=$(find_uv) || { echo "AgentBlind: uv still can't be found after installing it." >&2; exit 1; }
 fi
 
