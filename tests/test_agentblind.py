@@ -380,6 +380,59 @@ class TestServerLauncher(unittest.TestCase):
         self.assertEqual(p.stdout, "")  # stdout is the MCP channel
 
 
+DESKTOP_MANIFEST = ROOT / "desktop" / "manifest.json"
+_bspec = importlib.util.spec_from_file_location("build_mcpb", ROOT / "scripts" / "build_mcpb.py")
+build_mcpb = importlib.util.module_from_spec(_bspec)
+_bspec.loader.exec_module(build_mcpb)
+
+
+class TestDesktopExtension(unittest.TestCase):
+    """The Claude Desktop bundle must stay in step with the plugin and the server."""
+
+    def setUp(self):
+        self.manifest = json.loads(DESKTOP_MANIFEST.read_text())
+
+    def test_version_matches_plugin(self):
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual(self.manifest["version"], plugin["version"])
+        self.assertEqual(self.manifest["name"], "agentblind")
+
+    def test_manifest_lists_every_server_tool(self):
+        import re
+        src = (ROOT / "server" / "agentblind.py").read_text(encoding="utf-8")
+        server_tools = re.findall(r"@mcp\.tool\(\)\s+(?:async\s+)?def\s+(\w+)", src)
+        self.assertEqual(len(server_tools), 9)
+        self.assertEqual(sorted(t["name"] for t in self.manifest["tools"]), sorted(server_tools))
+
+    def test_runs_the_server_with_desktops_uv(self):
+        server = self.manifest["server"]
+        self.assertEqual(server["type"], "uv")
+        self.assertEqual(server["mcp_config"]["command"], "uv")
+        args = server["mcp_config"]["args"]
+        self.assertEqual(args[-3:], ["python", server["entry_point"], "serve"])
+        self.assertIn("${__dirname}", args)
+
+    def test_bundle_files_exist_and_skip_hooks(self):
+        for src, rel in build_mcpb.FILES:
+            self.assertTrue((ROOT / src).is_file(), src)
+            self.assertFalse(rel.startswith("hooks/"), "Desktop chat has no hooks")
+        self.assertIn(("server/agentblind.py", self.manifest["server"]["entry_point"]),
+                      build_mcpb.FILES)
+
+    def test_pyproject_matches_inline_metadata(self):
+        text = build_mcpb.pyproject(self.manifest)
+        for dep in ('"mcp>=1.2.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
+            self.assertIn(dep, text)
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("needs Python 3.11+ to parse TOML")
+        project = tomllib.loads(text)["project"]
+        self.assertEqual(project["version"], self.manifest["version"])
+        self.assertEqual(project["requires-python"], ">=3.10")
+        self.assertEqual(len(project["dependencies"]), 3)
+
+
 @unittest.skipUnless(hasattr(sys, "stdlib_module_names"), "needs Python 3.10+")
 class TestStdlibOnly(unittest.TestCase):
     """hooks/guard.py and lib/ run with plain python3, so they may import only the stdlib."""
