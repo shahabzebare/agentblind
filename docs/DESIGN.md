@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-09, v0.5.0. Author: Shahab Zebari.
+Status as of 2026-12-09, v0.6.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -43,10 +43,14 @@ only ever handling a secret's **name**.
 | `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; tests that need uv skip without it |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
+| `commands/list.md` | `/agentblind:list [filter]`: calls `list_secrets` and shows the result; `allowed-tools` pre-approves only `mcp__plugin_agentblind_agentblind__list_secrets` | — |
 
 ## Data (`~/.agentblind/index.json`, mode 600, never holds values)
 
-- `secrets.NAME`: description, created, updated, `fps` (keyed BLAKE2b fingerprints: 6-char
+- `secrets.NAME`: description, created, updated, `last_used` (the last time `write_env`,
+  `inject_template`, `run_with_secrets`, `copy_secret` or `paste_secret` used it), `used_in`
+  (file path to the variable names AgentBlind wrote it as), `scannable` (false for values
+  under 8 characters, which have no raw-form fingerprint), `fps` (keyed BLAKE2b fingerprints: 6-char
   prefix and full value, for raw, base64, base64 with a trailing newline, URL-encoded,
   JSON-escaped, dotenv-escaped and shell-quoted forms; forms under 8 characters are skipped),
   `fp_version` (fingerprints from an older version are refreshed the next time the server
@@ -58,7 +62,9 @@ only ever handling a secret's **name**.
 
 ## MCP tools
 
-`list_secrets`, `request_secret` (native hidden dialog: osascript, PowerShell
+`list_secrets` (optional `filter` on name or description; per secret: description,
+created, updated, last used, and the files and variables that hold it; never touches the
+keychain), `request_secret` (native hidden dialog: osascript, PowerShell
 Get-Credential, or zenity/kdialog; otherwise it returns a CLI command for the user),
 `write_env` (upserts lines, keeps CRLF and file mode, warns if not gitignored; `plain` sets
 non-secret lines so the agent never edits the file), `inject_template`
@@ -190,11 +196,25 @@ non-secret lines so the agent never edits the file), `inject_template`
   when they change on disk, and re-reads up to five recent ones after compaction. Neither
   passes through PostToolUse, so a template Claude wrote must never become the file that
   holds the values.
+- **Where a secret is used (v0.6.0):** `list_secrets` reads the first 256 KB of each file
+  in `files` and runs the fingerprint redaction over it, so the list shows which secrets a
+  file holds now, not just what was written once (a hand-edited or deleted file is
+  reflected). The variable or key name comes from the redacted text (`KEY=[REDACTED...]`,
+  `"key": "[REDACTED...]"`). It reads no value from the store, so listing never triggers a
+  keychain prompt. Values under 8 characters have no raw fingerprint, so for those it falls
+  back to `used_in`, recorded when `write_env` or `inject_template` wrote them. The CLI's
+  `list --json` prints the same data for scripts.
 - **Short values only in AgentBlind's own tools:** fingerprinting values under 8 characters
   would make them cheap to brute-force from `index.json` and would cause false matches in
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.6.0: 63 tests, adding `list_secrets` (no value in text or JSON output, files and
+variables found by fingerprint, short values from the record, missing files, filter,
+`last_used` and `rename` keeping metadata, `list --json`, the slash command's
+`allowed-tools`). `/agentblind:list` passes `claude plugin validate .`; not yet run in a
+live Claude Code session.
 
 v0.5.0: 55 tests, adding the Codex and Cursor modes (deny, redaction and prompt formats,
 fail-closed answers, `run-guard.sh` answers without an interpreter), the Codex plugin files,
