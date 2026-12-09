@@ -140,6 +140,25 @@ def record_env_vars(data: dict, names) -> None:
             data["env_vars"].append(n)
 
 
+def now_stamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M")
+
+
+def record_use(data: dict, name: str, path=None, var: str = "") -> None:
+    """Remember that AgentBlind used a secret (last_used) and, when it wrote it into a
+    file, which file and variable. Names and paths only, never the value."""
+    meta = data.get("secrets", {}).get(name)
+    if meta is None:
+        return
+    meta["last_used"] = now_stamp()
+    if path is not None:
+        used = meta.setdefault("used_in", {})
+        vars_ = used.setdefault(norm(path), [])
+        if var and var not in vars_:
+            vars_.append(var)
+            vars_.sort()
+
+
 def record_exposure(data: dict, name: str) -> None:
     """Remember that a secret was put on screen or clipboard (turns on the screen guard)."""
     data["exposures"][name] = int(time.time())
