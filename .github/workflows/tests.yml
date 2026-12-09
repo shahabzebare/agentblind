@@ -62,3 +62,32 @@ jobs:
 
       - name: Validate plugin and marketplace manifests
         run: claude plugin validate .
+
+  desktop-extension:
+    name: Claude Desktop extension (.mcpb)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      AGENTBLIND_STORE: file
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: astral-sh/setup-uv@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build, validate and smoke-test the bundle
+        # Starts the server from the packed bundle and checks it lists the manifest's tools.
+        run: python scripts/build_mcpb.py --smoke
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentblind-mcpb
+          path: dist/agentblind.mcpb
+          if-no-files-found: error

@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-08, v0.3.2. Author: Shahab Zebari.
+Status as of 2026-12-09, v0.4.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -30,6 +30,8 @@ only ever handling a secret's **name**.
 | `server/agentblind.py` | MCP server (`serve`) + CLI (`set`, `list`, `copy`, `rename`, `delete`, `doctor`, `screen-test`) | uv script: `mcp>=1.2,<2`, `keyring`, `pyperclip` |
 | `server/run-server`, `server/run-server.cmd` | What `plugin.json` starts: find uv (as below) and exec `uv run --script agentblind.py serve`; without uv, print `uv was not found` to stderr and exit 127 (stdout stays clean for MCP) | POSIX `sh` / Windows `cmd` |
 | `lib/find-uv.sh` | The uv search shared by the two POSIX launchers: `AGENTBLIND_UV`, PATH, `UV_INSTALL_DIR`, `XDG_BIN_HOME`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`. `find_uv()` in `agentblind_common.py` and `run-server.cmd` mirror it | POSIX `sh` |
+| `desktop/manifest.json` | Claude Desktop extension manifest (MCPB `manifest_version` 0.4, server type `uv`, platforms darwin and win32). Its version must equal `plugin.json`'s (a test checks), and its `tools` list must match the server's (a test checks) | — |
+| `scripts/build_mcpb.py` | Builds `dist/agentblind.mcpb`: stages the manifest, `server/agentblind.py`, `lib/agentblind_common.py` and `LICENSE`, writes `pyproject.toml` from the script's inline metadata, pins `uv.lock`, then runs the pinned `@anthropic-ai/mcpb` CLI to validate and pack. `--smoke` starts the packed server and checks `tools/list` | stdlib; needs uv and npx |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
@@ -120,6 +122,21 @@ non-secret lines so the agent never edits the file), `inject_template`
   extensionless path: POSIX runs the script by its shebang (git keeps the exec bit), and
   on Windows the path is expected to resolve to `run-server.cmd` the way Node's
   cross-spawn resolves `PATHEXT`. That Windows path is untested.
+- **Claude Desktop extension (v0.4.0):** Desktop chat users shouldn't need a Terminal,
+  uv or Python. MCPB's `uv` server type (manifest 0.4) has Claude Desktop run the server
+  with its own uv, which fetches Python and the dependencies from `pyproject.toml`, so the
+  bundle is ~90 KB and has no compiled code. The alternatives were worse: the `python` type
+  needs the user's Python plus bundled wheels per OS (keyring pulls platform-specific
+  packages), and a frozen binary would need a build per OS and signing. `mcp_config` runs
+  `uv run --directory ${__dirname} python server/agentblind.py serve`: `python FILE` runs
+  in the project environment Desktop synced, where `uv run FILE` would read the script's
+  inline metadata and build a second environment. `pyproject.toml` is generated from that
+  inline metadata so the dependencies have one source, and `uv.lock` is pinned at build
+  time. `hooks/` is left out: chat has no hooks, so only the server's own guarantees apply
+  (no tool returns a value; `run_with_secrets` and `view_masked` redact). The bundle shares
+  the keychain service and `~/.agentblind` with the plugin. A release workflow attaches it
+  to every published GitHub release as `agentblind.mcpb` (a stable "latest" URL) and fails
+  if the tag doesn't match the version.
 - **No in-place injection (v0.3.0):** Claude Code shows the model files it wrote or read
   when they change on disk, and re-reads up to five recent ones after compaction. Neither
   passes through PostToolUse, so a template Claude wrote must never become the file that
@@ -129,6 +146,13 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.4.0: 39 tests, adding the Desktop extension: manifest version equals the plugin's, its
+tools equal the server's `@mcp.tool` functions, it runs the server through uv, the bundle
+skips `hooks/`, and the generated `pyproject.toml` matches the inline metadata. By hand and
+in CI: `mcpb validate` and `mcpb pack` (CLI 2.1.2) pass, and the server started from the
+unpacked bundle with the manifest's own command answered `initialize` and listed all 9
+tools. Not yet installed in a real Claude Desktop.
 
 v0.3.2: 34 tests, adding the server launcher: `plugin.json` points at it, it starts the
 server with uv only in a fake `~/.local/bin`, and without uv it exits 127 with a clear
@@ -166,6 +190,10 @@ grab. Fail-closed path. `claude plugin validate` passes.
 
 ## Not yet tested
 
+Installing `agentblind.mcpb` in Claude Desktop on macOS and Windows: the first start (Desktop's
+uv fetching Python and dependencies), the dialog, keychain prompt and `paste_secret` from
+Desktop, and that a secret stored in Desktop is usable from Claude Code and back.
+
 macOS and Windows dialogs, keychain prompts and paste keystrokes. A live Claude Code
 session, including whether `updatedToolOutput` replaces computer-use screenshot images.
 Windows PowerShell credential-prompt edge cases. Whether the v0.3.0 exit trap changes how
@@ -179,16 +207,18 @@ rewrite output). Values under 8 characters are not redacted by the hooks. If the
 wrote or read a file earlier in a session and a secret is later put into that same file,
 Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records
-original tool output. OCR can miss text it can't detect. Clipboard-history apps may record
+original tool output. In Claude Desktop chat there are no hooks at all: a pasted key
+reaches the model, and other extensions' output is not redacted. OCR can miss text it can't detect. Clipboard-history apps may record
 copies. The file fallback store is plaintext.
 
 ## Roadmap
 
-1. Live test on macOS (CLI + Desktop Code tab); fix whatever breaks.
+1. Live test on macOS (CLI, Desktop Code tab, and the `.mcpb` in Desktop chat); fix whatever breaks.
 2. macOS Vision OCR engine (no 500 MB download, faster), keeping RapidOCR as the fallback.
 3. Before `paste_secret`, detect whether the focused field is a secure field (macOS AX,
    Windows UIA) and tell the agent.
 4. Grow `tests/` (started in v0.3.0) to cover dialogs, clipboard and the screen guard,
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
-5. Publish: GitHub marketplace, MCP registry listing, optional PyPI package `agentblind`.
+5. Publish: GitHub marketplace, first GitHub release (attaches `agentblind.mcpb`), MCP
+   registry listing, optional PyPI package `agentblind`.
 6. Windows live test and polish.

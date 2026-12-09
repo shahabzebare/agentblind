@@ -1,0 +1,46 @@
+{
+  "manifest_version": "0.4",
+  "name": "agentblind",
+  "display_name": "AgentBlind",
+  "version": "0.4.0",
+  "description": "Let Claude set up API keys without seeing them: keychain storage, a hidden-input dialog, and tools that write .env files, fill config templates and run commands using secret names only.",
+  "long_description": "AgentBlind stores API keys, tokens and passwords in your OS keychain. Claude works only with each secret's **name**, and AgentBlind's tools put the real value where it needs to go: a `.env` file, a config file, a command's environment, or your clipboard. When a key is missing, Claude asks for it through a hidden-input dialog on your screen, so you never paste it into the chat.\n\nIn Claude Desktop this extension adds the MCP tools only. The guards that block a key pasted into the chat and hide secrets in other tools' output are Claude Code hooks, and Claude Desktop chat has no hooks. Don't paste keys into the chat, and don't let other extensions read files that hold secrets. See the README for details.",
+  "author": {
+    "name": "Shahab Zebari",
+    "url": "https://github.com/shahabzebare"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shahabzebare/agentblind"
+  },
+  "homepage": "https://github.com/shahabzebare/agentblind",
+  "documentation": "https://github.com/shahabzebare/agentblind#claude-desktop-chat",
+  "support": "https://github.com/shahabzebare/agentblind/issues",
+  "license": "MIT",
+  "keywords": ["secrets", "api-keys", "security", "keychain", "env"],
+  "server": {
+    "type": "uv",
+    "entry_point": "server/agentblind.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--directory", "${__dirname}", "python", "server/agentblind.py", "serve"]
+    }
+  },
+  "tools": [
+    { "name": "list_secrets", "description": "List stored secret names, descriptions and the files that hold them. Never returns values." },
+    { "name": "request_secret", "description": "Ask you for a secret in a hidden-input dialog on your screen and store it in the OS keychain." },
+    { "name": "write_env", "description": "Set variables in a .env file from stored secrets." },
+    { "name": "inject_template", "description": "Fill {{agentblind:NAME}} placeholders from a template into a separate output file." },
+    { "name": "run_with_secrets", "description": "Run a command with secrets in its environment or stdin, with the values redacted from its output." },
+    { "name": "view_masked", "description": "Show a file with stored secrets and credential-looking values masked." },
+    { "name": "copy_secret", "description": "Put a secret on your clipboard for you to paste, cleared automatically." },
+    { "name": "paste_secret", "description": "Paste a secret into the focused field (for computer use), then restore the clipboard." },
+    { "name": "delete_secret", "description": "Delete a stored secret, only when you ask." }
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": {
+      "python": ">=3.10"
+    }
+  }
+}
