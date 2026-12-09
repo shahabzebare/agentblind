@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-09, v0.4.0. Author: Shahab Zebari.
+Status as of 2026-12-09, v0.5.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -33,10 +33,13 @@ only ever handling a secret's **name**.
 | `desktop/manifest.json` | Claude Desktop extension manifest (MCPB `manifest_version` 0.4, server type `uv`, platforms darwin and win32). Its version must equal `plugin.json`'s (a test checks), and its `tools` list must match the server's (a test checks) | — |
 | `scripts/build_mcpb.py` | Builds `dist/agentblind.mcpb`: stages the manifest, `server/agentblind.py`, `lib/agentblind_common.py` and `LICENSE`, writes `pyproject.toml` from the script's inline metadata, pins `uv.lock`, then runs the pinned `@anthropic-ai/mcpb` CLI to validate and pack. `--smoke` starts the packed server and checks `tools/list` | stdlib; needs uv and npx |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
-| `hooks/guard.py` | `pre` / `post` / `prompt` hooks | stdlib only (fast: ~60 ms) |
+| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt` | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
 | `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
+| `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
+| `install.sh` | One-line installer (`curl ... \| sh -s -- cursor\|codex`): finds uv or offers Astral's installer (`--yes` to skip the question), downloads the repo tarball (`AGENTBLIND_REF`, default `main`) unless run from a checkout, then runs `scripts/install.py` with uv | POSIX `sh`, curl or wget |
+| `scripts/install.py` | Cursor: copies the runtime to `~/.agentblind/app` (one-step swap), warms uv's cache, merges `~/.cursor/mcp.json` and `~/.cursor/hooks.json` (keeps other entries, backs each file up once to `FILE.agentblind.bak`, refuses invalid JSON, replaces its own entries on a re-run). Codex: runs `codex plugin marketplace add` and `codex plugin add`. `--uninstall` removes only AgentBlind's entries | stdlib only |
 | `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; tests that need uv skip without it |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
@@ -80,6 +83,20 @@ non-secret lines so the agent never edits the file), `inject_template`
   A string over 2 MB is replaced with a notice; if redaction crashes, every string of 8+
   characters is replaced, keeping the output's shape. When the result has images and the
   screen guard is active, it hands them to `screen_guard.py`.
+- **Codex** (`codex-*`): the same checks. `codex-pre` doesn't add the exit trap (Codex runs
+  PostToolUse for failed commands too). `codex-post` can't rewrite a result, so when output
+  holds a stored secret it answers `decision: "block"`, which makes Codex replace the result
+  with the reason, and the reason is the redacted output. Prompt blocks use only
+  `decision`/`reason` (no `hookSpecificOutput`).
+- **Cursor** (`cursor-*`): `cursor-shell` (beforeShellExecution) runs the Bash checks and
+  answers `permission` allow/deny with `user_message`/`agent_message`; `cursor-read`
+  (beforeReadFile) denies protected paths and any file whose `content` holds a stored
+  secret's fingerprint; `cursor-post` (postToolUse) parses `tool_output`, and on a hit
+  returns `updated_mcp_tool_output` (applied by Cursor to MCP tools only) plus
+  `additional_context` telling the model not to repeat the value; `cursor-prompt`
+  (beforeSubmitPrompt) answers `continue`. Permission hooks always answer, because
+  `failClosed` treats an empty answer as a failure; `run-guard.sh` answers "allow" when it
+  finds no interpreter, as it lets Claude Code's hooks through.
 - **AgentBlind's own tools** (`view_masked`, `run_with_secrets`) load every stored value and
   replace each form of it down to 4 characters, so short values are hidden there too.
 - **screen guard:** RapidOCR reads each image. Wide or low-confidence lines are re-read in
@@ -137,6 +154,38 @@ non-secret lines so the agent never edits the file), `inject_template`
   the keychain service and `~/.agentblind` with the plugin. A release workflow attaches it
   to every published GitHub release as `agentblind.mcpb` (a stable "latest" URL) and fails
   if the tag doesn't match the version.
+- **Codex and Cursor (v0.5.0).** Checked against Codex CLI 0.174 with a local fake model
+  server (so real Codex ran the hooks and the MCP server, and the requests it sent the model
+  could be searched for the value):
+  - Codex already installed the Claude Code plugin from this marketplace (it reads
+    `.claude-plugin/marketplace.json` and `plugin.json`), but the MCP server failed with "No
+    such file or directory": Codex doesn't expand `${CLAUDE_PLUGIN_ROOT}` in an MCP command,
+    and it ran no hooks. A `.codex-plugin/plugin.json` takes precedence and fixes both.
+  - In that manifest, a relative MCP `command` resolves against the session folder, and
+    `${PLUGIN_ROOT}` isn't expanded, but `cwd: "./"` resolves to the plugin root. So the
+    server is `sh server/run-server serve` with `cwd: "./"`. The cost: the server's working
+    folder is the plugin, not the project, hence the relative-path check below. The portable
+    root `plugin.json` + `mcp.json` format gave the server `PLUGIN_ROOT` but loaded no hooks
+    in the CLI, and Claude Code's `hooks/hooks.json` must not load in Codex (its post output
+    is Claude-only), so the manifest names `codex/hooks.json`, which replaces discovery.
+  - Hooks get `PLUGIN_ROOT`. Codex skips plugin hooks until the user trusts them in
+    `/hooks`, and a hook that crashes or times out lets the action through (no fail-closed
+    option). Bash `tool_response` is a plain string. A blocked PostToolUse result is replaced
+    by the reason.
+  - Cursor: a one-click "Add to Cursor" link can add an MCP server but not hooks, and the
+    server needs its files on disk, so a link would need a published package (PyPI) and
+    would give the server only. Cursor plugins can carry hooks, but installing one from
+    GitHub needs a team marketplace or a copy into `~/.cursor/plugins/local`, and couldn't
+    be tested here. User-level `~/.cursor/mcp.json` and `~/.cursor/hooks.json` are the
+    documented, stable route, so the installer writes those. Cursor runs hooks through
+    PowerShell on Windows, so the installer adds no hooks there.
+  - uv: the installer offers Astral's official installer when uv is missing rather than
+    installing it silently, and needs `--yes` when it can't ask.
+- **Relative paths (v0.5.0):** Claude Code sets `CLAUDE_PROJECT_DIR`; Codex starts plugin
+  servers in the plugin folder, and other clients may use the home folder or `/`. When the
+  server's working folder is one of those, it refuses relative paths and a
+  `run_with_secrets` without `cwd`, and asks for a full path, so a `.env` never lands
+  inside the plugin. The server's instructions ask for full paths.
 - **No in-place injection (v0.3.0):** Claude Code shows the model files it wrote or read
   when they change on disk, and re-reads up to five recent ones after compaction. Neither
   passes through PostToolUse, so a template Claude wrote must never become the file that
@@ -146,6 +195,19 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.5.0: 55 tests, adding the Codex and Cursor modes (deny, redaction and prompt formats,
+fail-closed answers, `run-guard.sh` answers without an interpreter), the Codex plugin files,
+the relative-path check, and the installer (Cursor files merged, idempotent, uninstalled,
+broken JSON left alone; Codex commands run; the installed guard answers a Cursor event).
+By hand with Codex CLI 0.174 and a fake model server: the plugin installs from a local
+marketplace, the MCP server starts from the plugin cache and lists all 9 tools, a pasted key
+is blocked before any request reaches the model and is stored, `printenv TEST_KEY` and
+`cat .env` (written by `write_env`) are denied, a failing command's output is redacted,
+and the stored value never appeared in any request Codex sent. The MCP server started from
+the plugin folder refused `.env` and accepted the full path. `install.sh cursor` ran against
+a temporary home, and the installed hooks answered Cursor-shaped events. Not run in a live
+Cursor, or in Codex with a real model and the `/hooks` trust screen.
 
 v0.4.0: 39 tests, adding the Desktop extension: manifest version equals the plugin's, its
 tools equal the server's `@mcp.tool` functions, it runs the server through uv, the bundle
@@ -190,6 +252,11 @@ grab. Fail-closed path. `claude plugin validate` passes.
 
 ## Not yet tested
 
+A live Cursor (Grok Build) session: the hooks' answers, whether `permission: "allow"` skips
+Cursor's own command approval, whether `updated_mcp_tool_output` takes the shape AgentBlind
+sends, and the MCP server's working folder. Codex's `/hooks` trust screen and the Codex
+app. `install.sh` downloading from GitHub on macOS. Codex and Cursor on Windows.
+
 Installing `agentblind.mcpb` in Claude Desktop on macOS and Windows: the first start (Desktop's
 uv fetching Python and dependencies), the dialog, keychain prompt and `paste_secret` from
 Desktop, and that a secret stored in Desktop is usable from Claude Code and back.
@@ -208,7 +275,9 @@ wrote or read a file earlier in a session and a secret is later put into that sa
 Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records
 original tool output. In Claude Desktop chat there are no hooks at all: a pasted key
-reaches the model, and other extensions' output is not redacted. OCR can miss text it can't detect. Clipboard-history apps may record
+reaches the model, and other extensions' output is not redacted. In Cursor, shell output
+isn't redacted (Cursor can replace only MCP output). In Codex, the guards fail open and run
+only after the user trusts them. OCR can miss text it can't detect. Clipboard-history apps may record
 copies. The file fallback store is plaintext.
 
 ## Roadmap
@@ -220,5 +289,8 @@ copies. The file fallback store is plaintext.
 4. Grow `tests/` (started in v0.3.0) to cover dialogs, clipboard and the screen guard,
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
 5. Publish: GitHub marketplace, first GitHub release (attaches `agentblind.mcpb`), MCP
-   registry listing, optional PyPI package `agentblind`.
+   registry listing, optional PyPI package `agentblind` (would allow a one-click "Add to
+   Cursor" link for the server), Cursor marketplace plugin (`.cursor-plugin/`) and the
+   Codex plugin directory.
 6. Windows live test and polish.
+7. Live test in Cursor and in Codex with a real model; Windows support for both.

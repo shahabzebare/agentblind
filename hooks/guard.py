@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""AgentBlind hooks for Claude Code (stdlib only, never touches secret values).
+"""AgentBlind hooks for Claude Code, Codex and Cursor (stdlib only, never touches secret values).
 
+Claude Code (hooks/hooks.json):
   guard.py pre     PreToolUse:  block commands/reads that would print secret material
   guard.py post    PostToolUse: redact any stored secret that shows up in tool output
   guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message
+
+Codex (codex/hooks.json): codex-pre, codex-post, codex-prompt. Same checks; Codex has no
+way to rewrite a tool result, so codex-post blocks the result and hands Codex the redacted
+copy as the replacement.
+
+Cursor (written to ~/.cursor/hooks.json by scripts/install.py): cursor-shell
+(beforeShellExecution), cursor-read (beforeReadFile), cursor-post (postToolUse),
+cursor-prompt (beforeSubmitPrompt). Cursor can only replace MCP tool output.
 """
 
 import json
@@ -52,14 +61,44 @@ SECRET_VAR = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|P
 PRINTERS = re.compile(r"\b(?:echo|printf|printenv|print|Write-Output|Write-Host|tee|cat)\b", re.I)
 
 
-def deny(reason: str) -> int:
-    print(json.dumps({
+# Who a blocked chat message was not sent to, per client.
+AGENT = {"claude": "Claude", "codex": "Codex", "cursor": "the AI model"}
+
+MODES = {
+    "pre": ("claude", "pre"), "post": ("claude", "post"), "prompt": ("claude", "prompt"),
+    "codex-pre": ("codex", "pre"), "codex-post": ("codex", "post"), "codex-prompt": ("codex", "prompt"),
+    "cursor-shell": ("cursor", "pre"), "cursor-read": ("cursor", "read"),
+    "cursor-post": ("cursor", "post"), "cursor-prompt": ("cursor", "prompt"),
+}
+
+
+def emit(obj) -> int:
+    print(json.dumps(obj))
+    return 0
+
+
+def deny(reason: str, client: str = "claude") -> int:
+    if client == "cursor":
+        return emit({
+            "permission": "deny",
+            "user_message": f"AgentBlind blocked this: {reason}",
+            "agent_message": f"AgentBlind blocked this: {reason} {ALTERNATIVES}",
+        })
+    # Codex reads Claude Code's PreToolUse output format.
+    return emit({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}",
         }
-    }))
+    })
+
+
+def allow(client: str) -> int:
+    """No objection. Claude Code and Codex take no output; Cursor's permission hooks
+    need a valid answer (an empty one counts as a failure when failClosed is on)."""
+    if client == "cursor":
+        return emit({"permission": "allow"})
     return 0
 
 
@@ -113,40 +152,68 @@ def off(var: str) -> bool:
     return os.environ.get(var, "on").lower() in ("0", "off", "false", "no")
 
 
-def wrap_for_redaction(tool: str, ti: dict):
-    """updatedInput that routes a failing command's output through PostToolUse, or None."""
+def wrap_for_redaction(tool: str, ti: dict, client: str = "claude"):
+    """updatedInput that routes a failing command's output through PostToolUse, or None.
+    Claude Code only: Codex runs PostToolUse for failed commands too."""
     cmd = ti.get("command")
-    if tool != "Bash" or not isinstance(cmd, str) or not cmd.strip() or off("AGENTBLIND_SAFE_EXIT"):
+    if client != "claude" or tool != "Bash" or not isinstance(cmd, str) or not cmd.strip() or off("AGENTBLIND_SAFE_EXIT"):
         return None
     if cmd.startswith(EXIT_TRAP):
         return None
     return dict(ti, command=EXIT_TRAP + "\n" + cmd)
 
 
-def pre(event: dict) -> int:
+def event_cwd(event: dict) -> str:
+    roots = event.get("workspace_roots") or []
+    return event.get("cwd") or (roots[0] if roots and isinstance(roots[0], str) else "") or os.getcwd()
+
+
+def pre(event: dict, client: str = "claude") -> int:
     if off("AGENTBLIND_PRE_GUARD"):
-        return 0
+        return allow(client)
     data = bk.load_index()
     if not data["secrets"] and not data["files"]:
-        return 0
-    tool = event.get("tool_name", "")
-    ti = event.get("tool_input") or {}
-    cwd = event.get("cwd") or os.getcwd()
+        return allow(client)
+    if client == "cursor":  # beforeShellExecution: {"command", "cwd"}
+        tool, ti = "Bash", {"command": event.get("command") or ""}
+    else:
+        tool, ti = event.get("tool_name", ""), event.get("tool_input") or {}
+    cwd = event_cwd(event)
     protected = bk.protected_paths(data)
     if tool in ("Read", "NotebookRead", "Grep", "Glob"):
         target = ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool == "Grep" else "")
         if target and bk.norm(bk.resolve(target, cwd)) in protected:
-            return deny(f"{target} holds AgentBlind secrets.")
+            return deny(f"{target} holds AgentBlind secrets.", client)
     elif tool in ("Bash", "PowerShell"):
         reason = check_command(ti.get("command") or "", cwd, data, protected)
         if reason:
-            return deny(reason)
+            return deny(reason, client)
         if data["secrets"]:
-            updated = wrap_for_redaction(tool, ti)
+            updated = wrap_for_redaction(tool, ti, client)
             if updated:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": "PreToolUse", "updatedInput": updated}}))
-    return 0
+    return allow(client)
+
+
+def read(event: dict) -> int:
+    """Cursor beforeReadFile: deny protected files, and any file whose content holds a
+    stored secret (Cursor passes the content, so this also catches files AgentBlind
+    didn't write)."""
+    if off("AGENTBLIND_PRE_GUARD"):
+        return allow("cursor")
+    data = bk.load_index()
+    if not data["secrets"] and not data["files"]:
+        return allow("cursor")
+    target = event.get("file_path") or ""
+    if target and bk.norm(bk.resolve(target, event_cwd(event))) in bk.protected_paths(data):
+        return deny(f"{target} holds AgentBlind secrets.", "cursor")
+    content = event.get("content")
+    if isinstance(content, str) and data["secrets"] and len(content) <= MAX_REDACT:
+        _, found = bk.redact(content, data)
+        if found:
+            return deny(f"{target or 'this file'} contains the value of {', '.join(sorted(found))}.", "cursor")
+    return allow("cursor")
 
 
 SCREEN_GUARD = ROOT / "hooks" / "screen_guard.py"
@@ -209,16 +276,8 @@ TOO_LARGE = ("[AgentBlind hid this {n}-character output: it is too large to chec
              "Write it to a file and look at parts of it, e.g. with head or grep.]")
 
 
-def post(event: dict) -> int:
-    tool = event.get("tool_name", "")
-    if tool.startswith("mcp__") and "agentblind" in tool.lower():
-        return 0  # AgentBlind's own tools redact their output already
-    data = bk.load_index()
-    if not data["secrets"]:
-        return 0
-    resp = event.get("tool_response", event.get("tool_output"))
-    if resp is None:
-        return 0
+def redact_response(resp, data: dict):
+    """Fingerprint-redact every string in a tool result. Returns (new result, notes)."""
     hits = set()
 
     def walk(x):
@@ -243,21 +302,77 @@ def post(event: dict) -> int:
     notes = [f"hid the value of {', '.join(sorted(hits))} in this output"] if hits else []
     if big:
         notes.append("hid an output too large to check")
-    if has_images(new) and bk.screen_guard_active(data):
+    return new, notes
+
+
+def own_tool(tool: str) -> bool:
+    """AgentBlind's own MCP tools redact their output already."""
+    return tool.startswith("mcp__") and "agentblind" in tool.lower()
+
+
+def as_text(x) -> str:
+    return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+
+
+def post(event: dict, client: str = "claude") -> int:
+    if client == "cursor":
+        return cursor_post(event)
+    if own_tool(event.get("tool_name", "")):
+        return 0
+    data = bk.load_index()
+    if not data["secrets"]:
+        return 0
+    resp = event.get("tool_response", event.get("tool_output"))
+    if resp is None:
+        return 0
+    new, notes = redact_response(resp, data)
+    if client == "claude" and has_images(new) and bk.screen_guard_active(data):
         new, note = screen_check(new)
         if note:
             notes.append(note)
     if not notes:
         return 0
-    print(json.dumps({
+    context = ("AgentBlind " + "; ".join(notes)
+               + ". The real value is still in place; do not try to recover it.")
+    if client == "codex":
+        # Codex can't rewrite a result, but a blocked PostToolUse replaces it with the
+        # reason. So the reason is the redacted output.
+        return emit({
+            "decision": "block",
+            "reason": f"[{context}]\n{as_text(new)}",
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context},
+        })
+    return emit({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
             "updatedToolOutput": new,
-            "additionalContext": "AgentBlind " + "; ".join(notes)
-            + ". The real value is still in place; do not try to recover it.",
+            "additionalContext": context,
         }
-    }))
-    return 0
+    })
+
+
+def cursor_post(event: dict) -> int:
+    """Cursor postToolUse. Cursor can replace only an MCP tool's output; for other tools
+    the model has the output already, so tell it not to repeat the value."""
+    data = bk.load_index()
+    if not data["secrets"]:
+        return emit({})
+    raw = event.get("tool_output")
+    if raw is None:
+        return emit({})
+    try:
+        resp = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        resp = raw
+    new, notes = redact_response(resp, data)
+    if not notes:
+        return emit({})
+    return emit({
+        "updated_mcp_tool_output": new if isinstance(new, dict) else {"output": new},
+        "additional_context": "AgentBlind " + "; ".join(notes) + ". If this was not an MCP tool, "
+        "the value may be visible to you: never repeat, copy or use it, and refer to the secret "
+        "by name instead.",
+    })
 
 
 # ------------------------------------------------------------ prompt guard
@@ -332,18 +447,36 @@ def store_via_cli(name: str, value: str, deadline: float):
     return "failed" if value in last else last[:200]
 
 
-def prompt(event: dict) -> int:
+def prompt(event: dict, client: str = "claude") -> int:
     if off("AGENTBLIND_PROMPT_GUARD"):
-        return 0
+        return pass_prompt(client)
     found = find_secrets(event.get("prompt") or "")
     if not found:
-        return 0
+        return pass_prompt(client)
     try:
         data = bk.load_index()
-        return block_prompt(*store_found(found, data))
+        return block_prompt(*store_found(found, data), client=client)
     except Exception as exc:  # still block: the message holds a secret
         err = exc.__class__.__name__
-        return block_prompt([], [(name, err) for name, _ in dict(found).items()])
+        return block_prompt([], [(name, err) for name, _ in dict(found).items()], client=client)
+
+
+def pass_prompt(client: str) -> int:
+    if client == "cursor":
+        return emit({"continue": True})
+    return 0
+
+
+def stop_prompt(text: str, client: str) -> int:
+    if client == "cursor":
+        return emit({"continue": False, "user_message": text})
+    if client == "codex":
+        return emit({"decision": "block", "reason": text})
+    return emit({
+        "decision": "block",
+        "reason": text,
+        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
+    })
 
 
 def store_found(found: list, data: dict):
@@ -373,8 +506,9 @@ def store_found(found: list, data: dict):
     return saved, failed
 
 
-def block_prompt(saved: list, failed: list) -> int:
-    lines = ["AgentBlind stopped this message because it contains a secret, so it was NOT sent to Claude."]
+def block_prompt(saved: list, failed: list, client: str = "claude") -> int:
+    lines = ["AgentBlind stopped this message because it contains a secret, so it was NOT sent "
+             f"to {AGENT[client]}."]
     if saved:
         lines.append("Saved to your keychain as: " + ", ".join(saved))
     for name, err in failed:
@@ -383,12 +517,7 @@ def block_prompt(saved: list, failed: list) -> int:
     example = saved[0] if saved else "THE_SECRET_NAME"
     lines.append(f'Re-send your request without the value and refer to it by name, e.g. '
                  f'"put {example} in .env using AgentBlind".')
-    print(json.dumps({
-        "decision": "block",
-        "reason": "\n".join(lines),
-        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
-    }))
-    return 0
+    return stop_prompt("\n".join(lines), client)
 
 
 GUARD_FAILED = ("AgentBlind's guard hit an internal error ({err}), so it blocked this to be safe. "
@@ -396,10 +525,11 @@ GUARD_FAILED = ("AgentBlind's guard hit an internal error ({err}), so it blocked
 
 
 def main() -> int:
-    """Fail closed: hooks.json sets onFailure "block" for pre and prompt, and an internal
-    error here blocks too. Errors name only the exception type, never its text, because
-    the text could hold part of a prompt or a file."""
+    """Fail closed: hooks.json sets onFailure "block" for pre and prompt (Cursor:
+    failClosed), and an internal error here blocks too. Errors name only the exception
+    type, never its text, because the text could hold part of a prompt or a file."""
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    client, kind = MODES.get(mode, ("claude", ""))
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")
         event = json.loads(raw)
@@ -408,12 +538,14 @@ def main() -> int:
     except Exception as exc:
         return guard_failed(mode, {}, f"unreadable input, {exc.__class__.__name__}")
     try:
-        if mode == "pre":
-            return pre(event)
-        if mode == "post":
-            return post(event)
-        if mode == "prompt":
-            return prompt(event)
+        if kind == "pre":
+            return pre(event, client)
+        if kind == "read":
+            return read(event)
+        if kind == "post":
+            return post(event, client)
+        if kind == "prompt":
+            return prompt(event, client)
     except Exception as exc:
         return guard_failed(mode, event, exc.__class__.__name__)
     return 0
@@ -421,26 +553,28 @@ def main() -> int:
 
 def guard_failed(mode: str, event: dict, err: str) -> int:
     print(f"agentblind hook ({mode}) error: {err}", file=sys.stderr)
-    if mode == "pre":
-        return deny(GUARD_FAILED.format(err=err, var="AGENTBLIND_PRE_GUARD"))
-    if mode == "prompt":
+    client, kind = MODES.get(mode, ("claude", ""))
+    if kind in ("pre", "read"):
+        return deny(GUARD_FAILED.format(err=err, var="AGENTBLIND_PRE_GUARD"), client)
+    if kind == "prompt":
         if off("AGENTBLIND_PROMPT_GUARD"):
-            return 0
-        print(json.dumps({
-            "decision": "block",
-            "reason": GUARD_FAILED.format(err=err, var="AGENTBLIND_PROMPT_GUARD"),
-            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
-        }))
-        return 0
-    if mode == "post":
-        return post_failed(event, err)
+            return pass_prompt(client)
+        return stop_prompt(GUARD_FAILED.format(err=err, var="AGENTBLIND_PROMPT_GUARD"), client)
+    if kind == "post":
+        return post_failed(event, err, client)
     return 0
 
 
-def post_failed(event: dict, err: str) -> int:
+def post_failed(event: dict, err: str, client: str = "claude") -> int:
     """Redaction crashed: hide every long string in the result (keeps the output's shape)."""
-    resp = event.get("tool_response")
     note = f"[AgentBlind could not check this output for secrets ({err}), so it was hidden.]"
+    context = "AgentBlind hid this output because its check failed. Try again."
+    if client == "codex":
+        return emit({"decision": "block", "reason": note,
+                     "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}})
+    if client == "cursor":
+        return emit({"updated_mcp_tool_output": {"output": note}, "additional_context": context})
+    resp = event.get("tool_response")
 
     def hide(x):
         if isinstance(x, str):
@@ -453,10 +587,9 @@ def post_failed(event: dict, err: str) -> int:
 
     if resp is None:
         return 0
-    print(json.dumps({"hookSpecificOutput": {
+    return emit({"hookSpecificOutput": {
         "hookEventName": "PostToolUse", "updatedToolOutput": hide(resp),
-        "additionalContext": "AgentBlind hid this output because its check failed. Try again."}}))
-    return 0
+        "additionalContext": context}})
 
 
 if __name__ == "__main__":

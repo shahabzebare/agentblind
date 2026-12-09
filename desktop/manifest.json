@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "agentblind",
   "display_name": "AgentBlind",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Let Claude set up API keys without seeing them: keychain storage, a hidden-input dialog, and tools that write .env files, fill config templates and run commands using secret names only.",
   "long_description": "AgentBlind stores API keys, tokens and passwords in your OS keychain. Claude works only with each secret's **name**, and AgentBlind's tools put the real value where it needs to go: a `.env` file, a config file, a command's environment, or your clipboard. When a key is missing, Claude asks for it through a hidden-input dialog on your screen, so you never paste it into the chat.\n\nIn Claude Desktop this extension adds the MCP tools only. The guards that block a key pasted into the chat and hide secrets in other tools' output are Claude Code hooks, and Claude Desktop chat has no hooks. Don't paste keys into the chat, and don't let other extensions read files that hold secrets. See the README for details.",
   "author": {

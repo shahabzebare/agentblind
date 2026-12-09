@@ -46,6 +46,39 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
+  installer:
+    # The no-uv path: a fresh home and a bare PATH, so install.sh has to fetch uv itself.
+    name: install.sh / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install for Cursor without uv
+        run: |
+          home="$(mktemp -d)"
+          env -i HOME="$home" PATH=/usr/bin:/bin sh install.sh cursor --yes
+          echo "FRESH_HOME=$home" >> "$GITHUB_ENV"
+
+      - name: Check the installed server and guards
+        run: |
+          export HOME="$FRESH_HOME" AGENTBLIND_STORE=file PATH=/usr/bin:/bin
+          test -x "$HOME/.local/bin/uv"
+          app="$HOME/.agentblind/app"
+          "$app/server/run-server" list
+          /usr/bin/python3 - <<'PY'
+          import json, os
+          hooks = json.load(open(os.path.expanduser("~/.cursor/hooks.json")))["hooks"]
+          assert set(hooks) == {"beforeSubmitPrompt", "beforeShellExecution", "beforeReadFile", "postToolUse"}, hooks
+          assert "agentblind" in json.load(open(os.path.expanduser("~/.cursor/mcp.json")))["mcpServers"]
+          PY
+          echo '{"command": "ls", "cwd": "/tmp"}' | sh "$app/hooks/run-guard.sh" cursor-shell | grep -q '"allow"'
+          env -i HOME="$HOME" PATH=/usr/bin:/bin sh install.sh cursor --uninstall
+
   validate:
     name: claude plugin validate
     runs-on: ubuntu-latest

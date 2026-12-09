@@ -1,7 +1,10 @@
 #!/bin/sh
 # AgentBlind hook launcher: run guard.py (stdlib only) with whatever Python 3 is here.
 #
-#   sh run-guard.sh pre|post|prompt      (hook event JSON on stdin)
+#   sh run-guard.sh MODE      (hook event JSON on stdin)
+#
+# MODE is pre|post|prompt (Claude Code), codex-pre|codex-post|codex-prompt (Codex) or
+# cursor-shell|cursor-read|cursor-post|cursor-prompt (Cursor).
 #
 # Claude Code started from the Dock or Start menu often has a short PATH without
 # ~/.local/bin, where uv installs. So look for Python 3 and uv in the usual places
@@ -75,9 +78,11 @@ if uv=$(find_uv); then
 fi
 
 # 3. Nothing to run the guard with.
-INSTALL='Install uv (https://docs.astral.sh/uv/getting-started/installation/) or Python 3, then restart Claude Code.'
+INSTALL='Install uv (https://docs.astral.sh/uv/getting-started/installation/) or Python 3, then restart.'
+STOPPED="AgentBlind stopped this message because it looks like it contains a key, so it was NOT sent. AgentBlind can't store it: no Python 3 or uv was found. $INSTALL"
+UNPROTECTED="AgentBlind is not protecting this session: no Python 3 or uv was found. $INSTALL"
 case "$mode" in
-    prompt)
+    prompt|codex-prompt|cursor-prompt)
         # Still stop the most obvious keys, using only grep.
         if grep -Eq -e 'sk-ant-[A-Za-z0-9_-]{20,}' \
                     -e 'sk-(proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}' \
@@ -86,10 +91,26 @@ case "$mode" in
                     -e 'AIza[0-9A-Za-z_-]{35}' -e '(AKIA|ASIA)[0-9A-Z]{16}' \
                     -e 'hf_[A-Za-z0-9]{30,}' -e 'gsk_[A-Za-z0-9]{40,}' -e 'xai-[A-Za-z0-9]{40,}' \
                     -e 'BEGIN [A-Z ]*PRIVATE KEY'; then
-            printf '%s\n' "{\"decision\": \"block\", \"reason\": \"AgentBlind stopped this message because it looks like it contains a key, so it was NOT sent to Claude. AgentBlind can't store it: no Python 3 or uv was found. $INSTALL\", \"hookSpecificOutput\": {\"hookEventName\": \"UserPromptSubmit\", \"suppressOriginalPrompt\": true}}"
+            case "$mode" in
+                prompt) printf '%s\n' "{\"decision\": \"block\", \"reason\": \"$STOPPED\", \"hookSpecificOutput\": {\"hookEventName\": \"UserPromptSubmit\", \"suppressOriginalPrompt\": true}}" ;;
+                codex-prompt) printf '%s\n' "{\"decision\": \"block\", \"reason\": \"$STOPPED\"}" ;;
+                cursor-prompt) printf '%s\n' "{\"continue\": false, \"user_message\": \"$STOPPED\"}" ;;
+            esac
         else
-            printf '%s\n' "{\"systemMessage\": \"AgentBlind is not protecting this session: no Python 3 or uv was found. $INSTALL\"}"
+            case "$mode" in
+                cursor-prompt) printf '%s\n' "{\"continue\": true}" ;;
+                *) printf '%s\n' "{\"systemMessage\": \"$UNPROTECTED\"}" ;;
+            esac
         fi
+        exit 0 ;;
+    cursor-shell|cursor-read)
+        # Cursor's permission hooks need an answer; failClosed blocks on an empty one.
+        cat >/dev/null
+        printf '%s\n' '{"permission": "allow"}'
+        exit 0 ;;
+    cursor-post)
+        cat >/dev/null
+        printf '%s\n' '{}'
         exit 0 ;;
     *)
         cat >/dev/null

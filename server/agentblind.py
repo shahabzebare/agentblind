@@ -425,11 +425,31 @@ def send_paste_keystroke(press_enter: bool) -> None:
 
 
 # ============================================================ file helpers
+NO_PROJECT_DIR = ("AgentBlind doesn't know your project folder here (this agent starts it in "
+                  "another folder), so a relative path would land in the wrong place. ")
+
+
+def project_dir() -> Optional[str]:
+    """The folder relative paths resolve against, or None when the server can't know it.
+    Claude Code sets CLAUDE_PROJECT_DIR. Codex starts plugin servers in the plugin's own
+    folder, and other clients may start them in the home folder or /."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        return env
+    cwd = os.path.realpath(os.getcwd())
+    unknown = {os.path.realpath(str(SCRIPT.parent.parent)), os.path.realpath(str(Path.home())),
+               os.path.realpath(os.sep)}
+    return None if cwd in unknown else cwd
+
+
 def resolve_path(p: str) -> Path:
     if not p:
         raise AgentBlindError("A file path is required.")
-    base = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    return Path(os.path.realpath(bk.resolve(p, base)))
+    expanded = os.path.expanduser(p)
+    base = project_dir()
+    if base is None and not os.path.isabs(expanded):
+        raise AgentBlindError(NO_PROJECT_DIR + f"Pass the full path instead of {p!r}.")
+    return Path(os.path.realpath(bk.resolve(p, base or os.getcwd())))
 
 
 def write_file(path: Path, text: str) -> None:
@@ -611,7 +631,12 @@ def op_run(command: str, env: Optional[dict] = None, stdin_secret: str = "",
         used[stdin_secret] = stdin_value = require_value(stdin_secret)
     full_env = os.environ.copy()
     full_env.update(injected)
-    workdir = str(resolve_path(cwd)) if cwd else (os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    if cwd:
+        workdir = str(resolve_path(cwd))
+    else:
+        workdir = project_dir()
+        if workdir is None:
+            raise AgentBlindError(NO_PROJECT_DIR + "Pass `cwd`: the full path of the folder to run in.")
     kwargs = dict(shell=True, cwd=workdir, env=full_env, capture_output=True, text=True,
                   errors="replace", timeout=max(1, min(int(timeout_seconds), 1800)))
     if stdin_value is None:
@@ -708,6 +733,7 @@ without ever seeing their values. Refer to secrets by NAME only.
   paste_secret (a focused GUI field during computer use) or copy_secret (user pastes).
 - Never try to see a value: inspect files with view_masked instead of reading them, and do
   not print environment variables, read the keychain or read the clipboard.
+- Pass full (absolute) file paths, and give run_with_secrets a `cwd`.
 - [REDACTED:agentblind:NAME] in any output means a secret was hidden from you; it is fine."""
 
 

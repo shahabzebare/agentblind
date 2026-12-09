@@ -107,7 +107,7 @@ class TestEscapedAndShortValues(Base):
     def test_run_with_secrets_hides_short_and_escaped(self):
         out = srv.op_run('echo "$P"; echo "$W"; printf %s "$W" | python3 -c '
                          '"import json,sys; print(json.dumps(sys.stdin.read()))"',
-                         {"P": "SHORT_PW", "W": "WEIRD_PW"})
+                         {"P": "SHORT_PW", "W": "WEIRD_PW"}, cwd=str(self.dir))
         self.assertNoValues(out)
         self.assertIn("[REDACTED:agentblind:SHORT_PW]", out)
 
@@ -433,6 +433,213 @@ class TestDesktopExtension(unittest.TestCase):
         self.assertEqual(len(project["dependencies"]), 3)
 
 
+class TestCodexHooks(Base):
+    """codex-* modes: Claude Code's checks, in the output format Codex reads."""
+
+    def test_pre_denies_and_does_not_wrap(self):
+        code, out, _ = hook("codex-pre", {"tool_name": "Bash", "tool_input": {"command": "printenv LONG_KEY"}})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        code, out, _ = hook("codex-pre", {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        self.assertEqual((code, out), (0, None))  # Codex runs PostToolUse for failures: no exit trap
+
+    def test_post_blocks_with_redacted_output(self):
+        code, out, _ = hook("codex-post", {"tool_name": "Bash", "tool_response": f"key={LONG}\n"})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("[REDACTED:agentblind:LONG_KEY]", out["reason"])
+        self.assertNoValues(json.dumps(out))
+        code, out, _ = hook("codex-post", {"tool_name": "Bash", "tool_response": "nothing here"})
+        self.assertEqual((code, out), (0, None))
+
+    def test_post_failure_hides_output(self):
+        code, out, err = hook("codex-post", "not json")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("could not check", out["reason"])
+
+    def test_prompt_blocks_in_codex_format(self):
+        code, out, _ = hook("codex-prompt", {"prompt": "hello"})
+        self.assertEqual((code, out), (0, None))
+        code, out, err = hook("codex-prompt", "not json")
+        self.assertEqual(out["decision"], "block")
+        self.assertNotIn("hookSpecificOutput", out)  # Codex rejects fields it doesn't know
+
+    def test_plugin_files(self):
+        manifest = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text())
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual((manifest["name"], manifest["version"]), ("agentblind", plugin["version"]))
+        for key in ("skills", "mcpServers", "hooks"):
+            self.assertTrue(manifest[key].startswith("./"), key)
+            self.assertTrue((ROOT / manifest[key]).exists(), key)
+        server = json.loads((ROOT / manifest["mcpServers"]).read_text())["mcpServers"]["agentblind"]
+        self.assertEqual(server["cwd"], "./")  # Codex resolves this against the plugin root
+        self.assertTrue((ROOT / server["args"][0]).is_file())
+        hooks = json.loads((ROOT / manifest["hooks"]).read_text())["hooks"]
+        self.assertEqual(set(hooks), {"UserPromptSubmit", "PreToolUse", "PostToolUse"})
+        for groups in hooks.values():
+            for h in groups[0]["hooks"]:
+                self.assertIn('"$PLUGIN_ROOT/hooks/run-guard.sh" codex-', h["command"])
+                self.assertNotIn("onFailure", h)
+
+
+class TestCursorHooks(Base):
+    """cursor-* modes, in the output format Cursor reads."""
+
+    def test_shell(self):
+        code, out, _ = hook("cursor-shell", {"command": "printenv LONG_KEY", "cwd": str(self.dir)})
+        self.assertEqual(out["permission"], "deny")
+        self.assertIn("LONG_KEY", out["agent_message"])
+        code, out, _ = hook("cursor-shell", {"command": "ls", "cwd": str(self.dir)})
+        self.assertEqual(out, {"permission": "allow"})
+
+    def test_read_checks_path_and_content(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        code, out, _ = hook("cursor-read", {"file_path": str(env), "content": ""})
+        self.assertEqual(out["permission"], "deny")
+        other = self.dir / "notes.txt"
+        code, out, _ = hook("cursor-read", {"file_path": str(other), "content": f"x {LONG} y"})
+        self.assertEqual(out["permission"], "deny")
+        self.assertNoValues(json.dumps(out))
+        code, out, _ = hook("cursor-read", {"file_path": str(other), "content": "harmless"})
+        self.assertEqual(out, {"permission": "allow"})
+
+    def test_post_replaces_mcp_output(self):
+        result = {"content": [{"type": "text", "text": f"token {LONG}"}]}
+        code, out, _ = hook("cursor-post", {"tool_name": "MCP:other", "tool_output": json.dumps(result)})
+        self.assertIn("[REDACTED:agentblind:LONG_KEY]", json.dumps(out["updated_mcp_tool_output"]))
+        self.assertNoValues(json.dumps(out))
+        code, out, _ = hook("cursor-post", {"tool_name": "Shell", "tool_output": '"ok"'})
+        self.assertEqual(out, {})
+
+    def test_prompt_and_failures(self):
+        code, out, _ = hook("cursor-prompt", {"prompt": "hello"})
+        self.assertEqual(out, {"continue": True})
+        code, out, _ = hook("cursor-prompt", "not json")
+        self.assertFalse(out["continue"])
+        code, out, _ = hook("cursor-shell", "not json")
+        self.assertEqual(out["permission"], "deny")
+        code, out, _ = hook("cursor-read", "not json")
+        self.assertEqual(out["permission"], "deny")
+
+
+class TestLauncherOtherClients(Base):
+    """Without any interpreter, Cursor's fail-closed hooks still get a valid answer."""
+
+    launch = TestLauncher.launch
+
+    def test_no_interpreter_other_clients(self):
+        for mode in ("cursor-shell", "cursor-read"):
+            code, out, _ = self.launch(mode, {"command": "env"}, AGENTBLIND_PYTHON="none")
+            self.assertEqual((code, out), (0, {"permission": "allow"}))
+        code, out, _ = self.launch("cursor-post", {"tool_output": "x"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(out, {})
+        code, out, _ = self.launch("cursor-prompt", {"prompt": "hi"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(out, {"continue": True})
+        code, out, _ = self.launch("cursor-prompt", {"prompt": f"key {LONG}"}, AGENTBLIND_PYTHON="none")
+        self.assertFalse(out["continue"])
+        code, out, _ = self.launch("codex-prompt", {"prompt": f"key {LONG}"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(set(out), {"decision", "reason"})
+        self.assertNotIn(LONG, json.dumps(out))
+
+
+class TestProjectDir(Base):
+    """Codex starts plugin servers in the plugin folder: relative paths must not land there."""
+
+    def test_relative_paths_need_a_known_project(self):
+        old_cwd, old_env = os.getcwd(), os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        try:
+            os.chdir(ROOT)
+            with self.assertRaises(srv.AgentBlindError):
+                srv.resolve_path(".env")
+            with self.assertRaises(srv.AgentBlindError):
+                srv.op_run("true")
+            self.assertEqual(srv.resolve_path(str(self.dir / ".env")).name, ".env")
+            os.environ["CLAUDE_PROJECT_DIR"] = str(self.dir)
+            self.assertEqual(srv.resolve_path(".env").parent, self.dir.resolve())
+            os.chdir(self.dir)
+            os.environ.pop("CLAUDE_PROJECT_DIR")
+            self.assertEqual(srv.resolve_path(".env").parent, self.dir.resolve())
+        finally:
+            os.chdir(old_cwd)
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            if old_env is not None:
+                os.environ["CLAUDE_PROJECT_DIR"] = old_env
+
+
+class TestInstaller(unittest.TestCase):
+    """scripts/install.py: Cursor config files and the Codex plugin commands."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="agentblind-install-"))
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.env = {**os.environ, "HOME": str(self.home), "AGENTBLIND_HOME": str(self.home / ".agentblind"),
+                    "PATH": f"{self.bin}:/usr/bin:/bin", "CODEX_HOME": str(self.home / ".codex")}
+
+    def install(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(ROOT / "scripts" / "install.py"), *args, "--no-warm"],
+                              capture_output=True, text=True, env=self.env, timeout=120)
+
+    def test_cursor_install_keeps_other_entries_and_is_idempotent(self):
+        cursor = self.home / ".cursor"
+        cursor.mkdir()
+        (cursor / "mcp.json").write_text('{"mcpServers": {"other": {"command": "x"}}}')
+        (cursor / "hooks.json").write_text('{"version": 1, "hooks": {"stop": [{"command": "./a.sh"}]}}')
+        for _ in range(2):
+            p = self.install("cursor")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        app = self.home / ".agentblind" / "app"
+        mcp = json.loads((cursor / "mcp.json").read_text())["mcpServers"]
+        self.assertEqual(set(mcp), {"other", "agentblind"})
+        self.assertEqual(mcp["agentblind"]["command"], str(app / "server" / "run-server"))
+        self.assertTrue(os.access(mcp["agentblind"]["command"], os.X_OK))
+        hooks = json.loads((cursor / "hooks.json").read_text())["hooks"]
+        self.assertEqual(hooks["stop"], [{"command": "./a.sh"}])
+        for event in ("beforeSubmitPrompt", "beforeShellExecution", "beforeReadFile", "postToolUse"):
+            self.assertEqual(len(hooks[event]), 1, event)
+            mode = hooks[event][0]["command"].rsplit(" ", 1)[1]
+            self.assertIn(mode, ("cursor-prompt", "cursor-shell", "cursor-read", "cursor-post"))
+        self.assertTrue(hooks["beforeShellExecution"][0]["failClosed"])
+        self.assertTrue((cursor / "mcp.json.agentblind.bak").exists())
+        # The installed copy runs: its guard answers a Cursor event.
+        raw = json.dumps({"command": "ls", "cwd": str(self.home)})
+        out = subprocess.run(hooks["beforeShellExecution"][0]["command"], shell=True, input=raw,
+                             capture_output=True, text=True, env=self.env, timeout=60).stdout
+        self.assertEqual(json.loads(out), {"permission": "allow"})
+
+        p = self.install("cursor", "--uninstall")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads((cursor / "mcp.json").read_text())["mcpServers"], {"other": {"command": "x"}})
+        self.assertEqual(json.loads((cursor / "hooks.json").read_text())["hooks"], {"stop": [{"command": "./a.sh"}]})
+
+    def test_cursor_leaves_broken_json_alone(self):
+        cursor = self.home / ".cursor"
+        cursor.mkdir()
+        (cursor / "mcp.json").write_text("{not json")
+        p = self.install("cursor")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("isn't valid JSON", p.stdout)
+        self.assertEqual((cursor / "mcp.json").read_text(), "{not json")
+
+    def test_codex_runs_the_plugin_commands(self):
+        log = self.home / "codex.log"
+        fake = self.bin / "codex"
+        fake.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n')
+        fake.chmod(0o755)
+        p = self.install("codex")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(log.read_text().splitlines(), [
+            "plugin marketplace add shahabzebare/agentblind", "plugin add agentblind@agentblind"])
+        self.assertIn("/hooks", p.stdout)
+
+    def test_codex_missing_explains(self):
+        p = self.install("codex")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("codex plugin marketplace add", p.stdout)
+
+    def test_install_sh_syntax(self):
+        subprocess.run(["sh", "-n", str(ROOT / "install.sh")], check=True)
+
+
 @unittest.skipUnless(hasattr(sys, "stdlib_module_names"), "needs Python 3.10+")
 class TestStdlibOnly(unittest.TestCase):
     """hooks/guard.py and lib/ run with plain python3, so they may import only the stdlib."""
@@ -440,7 +647,7 @@ class TestStdlibOnly(unittest.TestCase):
     def test_guard_and_lib_import_only_stdlib(self):
         import ast
         allowed = set(sys.stdlib_module_names) | {p.stem for p in (ROOT / "lib").glob("*.py")}
-        for path in [GUARD, *sorted((ROOT / "lib").glob("*.py"))]:
+        for path in [GUARD, ROOT / "scripts" / "install.py", *sorted((ROOT / "lib").glob("*.py"))]:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Import):
                     names = [a.name for a in node.names]

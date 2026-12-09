@@ -17,8 +17,9 @@ tools put the real value where it needs to go.
 - `[REDACTED:agentblind:NAME]` in any output means a value was hidden from you. That
   is expected; the real value is in place. Don't try to recover it.
 - Never create, Read, Edit or Write a file that holds (or will hold) a secret yourself.
-  Let `write_env` or `inject_template` create it. Claude Code shows you a file you have
-  touched when it changes on disk, so touching it first would expose the value.
+  Let `write_env` or `inject_template` create it. Some agents (Claude Code) show you a
+  file you have touched when it changes on disk, so touching it first would expose the value.
+- Pass full file paths to AgentBlind's tools, and a `cwd` to `run_with_secrets`.
 
 ## Workflow
 
