@@ -1,0 +1,40 @@
+{
+  "description": "AgentBlind: catch keys pasted into the chat, block commands that would print secrets, and hide stored secrets in tool output.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$PLUGIN_ROOT/hooks/run-guard.sh\" codex-prompt",
+            "timeout": 90,
+            "statusMessage": "AgentBlind: checking for keys"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$PLUGIN_ROOT/hooks/run-guard.sh\" codex-pre",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$PLUGIN_ROOT/hooks/run-guard.sh\" codex-post",
+            "timeout": 90
+          }
+        ]
+      }
+    ]
+  }
+}

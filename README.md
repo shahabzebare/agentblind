@@ -4,7 +4,7 @@
 
 Let AI agents set up API keys without ever seeing them.
 
-Coding agents such as Claude Code often stop at "paste your API key here", or refuse to
+Coding agents such as Claude Code, Codex and Cursor often stop at "paste your API key here", or refuse to
 type a key during computer use, because anything you paste into the chat goes into the
 model's context and transcript. AgentBlind removes that step. You store each secret once, in
 a hidden dialog or your own terminal, and it lands in your OS keychain. The agent works
@@ -24,31 +24,43 @@ to go.
 | Part | What it does |
 | --- | --- |
 | MCP server (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. |
-| Prompt guard (Claude Code hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
-| Read guard (Claude Code hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
-| Output redaction (Claude Code hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see below). |
+| Prompt guard (hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
+| Read guard (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
+| Output redaction (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see below). |
 | Screen guard (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
 | Skill + `/agentblind:add` command | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys. |
 
+The hooks run in Claude Code, Codex and Cursor, but each agent lets a hook do different
+things, so the protection differs. See [What each agent gets](#what-each-agent-gets).
+
 ## Install
 
-**Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/) (not needed
-for the Claude Desktop extension below, which uses Claude Desktop's own uv). It runs the
+| Agent | How |
+| --- | --- |
+| Claude Code (CLI, or the Code tab of the desktop app) | `/plugin marketplace add shahabzebare/agentblind`, then `/plugin install agentblind@agentblind` |
+| Codex CLI | `codex plugin marketplace add shahabzebare/agentblind`, then `codex plugin add agentblind@agentblind`, then trust the hooks in `/hooks` |
+| Cursor | one line in a terminal: `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
+| Claude Desktop chat | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
+| Other MCP agents | register the MCP server by hand (below) |
+
+**Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs the
 server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-automatically. The Claude Code hooks need only Python 3.8+ or uv. The hooks and the MCP
-server find uv even when it isn't on Claude Code's `PATH` (a Claude Code started from the
-Dock often doesn't see `~/.local/bin`, where uv installs): they also look in
-`~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. On Windows the hooks run in Git Bash, so install
-[Git for Windows](https://git-scm.com/downloads/win).
+automatically. If you don't have it, the installer (`install.sh`, for Cursor and Codex)
+offers to install it for you with Astral's official installer. The Claude Desktop extension
+doesn't need it: it uses Claude Desktop's own uv. The hooks need only Python 3.8+ or uv.
+The hooks and the MCP server find uv even when it isn't on the agent's `PATH` (an app
+started from the Dock often doesn't see `~/.local/bin`, where uv installs): they also look
+in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. On Windows the
+Claude Code hooks run in Git Bash, so install [Git for Windows](https://git-scm.com/downloads/win).
 
 If neither Python 3 nor uv can be found, the hooks don't lock you out. Every message gets
 a warning that AgentBlind isn't protecting the session, and a message that looks like it
 holds a key is still blocked. If a guard is installed but fails or times out, it blocks
-(see the security model).
+in Claude Code and Cursor (see the security model).
 
 ### Claude Code
 
-Push this folder to a GitHub repo, then in Claude Code:
+In Claude Code:
 
 ```
 /plugin marketplace add shahabzebare/agentblind
@@ -60,6 +72,57 @@ To try it without publishing: `claude --plugin-dir /path/to/agentblind`
 The Code tab of the Claude desktop app is Claude Code, so the same two commands install it
 there, hooks included.
 
+### Codex
+
+In a terminal:
+
+```bash
+codex plugin marketplace add shahabzebare/agentblind
+codex plugin add agentblind@agentblind
+```
+
+(or type `/plugins` inside Codex and install **agentblind** from there). Then start Codex,
+type **`/hooks`** and trust AgentBlind's three hooks. **Codex skips a plugin's hooks until
+you trust them**, so until you do you get the MCP server and the skill, but no guards. Codex
+asks again after an update changes a hook.
+
+No uv yet? This one line installs uv (it asks first) and then runs the two commands above:
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- codex
+```
+
+To update: `codex plugin marketplace upgrade agentblind`. To remove:
+`codex plugin remove agentblind@agentblind`. The plugin starts the server with `sh`, so it
+works on macOS and Linux; Windows isn't supported yet. If you added AgentBlind to
+`~/.codex/config.toml` by hand before, remove that `[mcp_servers.agentblind]` section.
+
+### Cursor
+
+In a terminal (macOS or Linux):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- cursor
+```
+
+Then restart Cursor. The installer:
+
+1. installs uv if you don't have it (it asks first; add `--yes` to skip the question),
+2. copies AgentBlind to `~/.agentblind/app` and prepares the server's Python packages,
+3. adds the MCP server to `~/.cursor/mcp.json` and the guards to `~/.cursor/hooks.json`.
+   Your other entries stay, and each file is backed up to `FILE.agentblind.bak` first.
+
+Run the same line again to update. To remove it, add `--uninstall`
+(`... | sh -s -- cursor --uninstall`); your stored secrets stay. From a clone, run
+`./install.sh cursor` instead. You can install both at once: `sh -s -- cursor codex`.
+
+Cursor is now called Grok Build. It still reads `~/.cursor`, so this works there too.
+
+**Windows:** the installer is a shell script, and Cursor runs hooks through PowerShell, so
+for now add only the MCP server by hand: clone this repo and put
+`"command": "C:\\path\\to\\agentblind\\server\\run-server.cmd", "args": ["serve"]` under
+`mcpServers.agentblind` in `%USERPROFILE%\.cursor\mcp.json` (untested).
+
 ### Claude Desktop chat
 
 Download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb)
@@ -69,53 +132,49 @@ what the extension does and installs it. No Terminal, config file, uv or Python 
 Claude Desktop runs the server with its own uv, which fetches Python and the three
 dependencies on first start (this takes a little while, once).
 
-**What you get, and what you don't.** In chat, AgentBlind is the MCP server only: all 9
-tools and the server's instructions to Claude. The guards in the table above are Claude
-Code hooks, and Claude Desktop chat has no hooks. So in chat:
-
-- A key you paste into the chat is **not** caught. It reaches the model and stays in the
-  conversation. Let Claude call `request_secret` instead, or run `agentblind set` yourself.
-- Nothing hides a secret that shows up in another extension's output. If you also use a
-  filesystem or shell extension, Claude can read a `.env` file through it. Ask Claude to use
-  `view_masked`, and don't approve reads of files that hold secrets.
-- AgentBlind's own tools still never return a value, and `run_with_secrets` and
-  `view_masked` still redact their output.
-- There is no screen guard, so `paste_secret` during computer use isn't followed by
-  screenshot redaction.
-
-The extension uses the same keychain entries and `~/.agentblind` index as the Claude Code
-plugin, so a secret stored in one is available in the other. It's built for macOS and
+The extension uses the same keychain entries and `~/.agentblind` index as the other
+installs, so a secret stored in one is available in the others. It's built for macOS and
 Windows (Windows is untested). Updates aren't automatic: install the new `.mcpb` from a
 later release to update.
 
-### Other agents (Codex, Cursor, Windsurf, ...)
+### Other agents (Windsurf, ...)
 
-Register the MCP server. The hooks are Claude Code-only, but the tools and the server's
-built-in instructions work everywhere.
+Clone this repo and register the MCP server. The tools and the server's built-in
+instructions work everywhere; the guards need the agent's hooks, so you get the server only.
 
 ```json
 {
   "mcpServers": {
     "agentblind": {
-      "command": "uv",
-      "args": ["run", "--quiet", "--script", "/path/to/agentblind/server/agentblind.py", "serve"]
+      "command": "/path/to/agentblind/server/run-server",
+      "args": ["serve"]
     }
   }
 }
 ```
 
-Codex (`~/.codex/config.toml`):
+Give the tools full file paths: AgentBlind can't always tell which folder the agent is
+working in, and then it refuses a relative path rather than write to the wrong place.
 
-```toml
-[mcp_servers.agentblind]
-command = "uv"
-args = ["run", "--quiet", "--script", "/path/to/agentblind/server/agentblind.py", "serve"]
-```
+### What each agent gets
+
+| Protection | Claude Code | Codex | Cursor | Claude Desktop chat |
+| --- | --- | --- | --- | --- |
+| The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | yes | yes | yes | yes |
+| Skill (how to work with secrets) | yes | yes | no (the server's built-in instructions only) | no (same) |
+| A key pasted into the chat is blocked and stored | yes | yes | yes | **no** |
+| Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | yes | yes | yes | **no** |
+| File reads of protected files are blocked | yes (`Read`, `Grep`) | via the shell only (Codex reads files with shell commands) | yes, and also any file whose content holds a stored secret | **no** |
+| A stored secret in a tool's output is hidden | every tool, including failed commands | shell commands and MCP tools | **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | **no** |
+| Screen guard for computer use | yes | no | no | no |
+| A guard that crashes or times out blocks the action | yes | **no**: Codex lets the action through | yes (`failClosed`) | n/a |
+
+In Codex, the guards run only after you trust them in `/hooks`.
 
 ### The CLI (for you, in your own terminal)
 
 ```bash
-alias agentblind='uv run --quiet --script /path/to/agentblind/server/agentblind.py'
+alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
 
 agentblind set OPENAI_API_KEY -d "chatbot"   # hidden prompt, value never echoed
 agentblind list                              # names only
@@ -214,8 +273,22 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
   `inject_template` create the files that hold secrets. If the agent already opened or
   wrote a file, don't put secrets into that same file in the same session.
 - **Claude Desktop chat.** The extension has no hooks, so none of the guards above run
-  there: a pasted key reaches the model, and other extensions' output isn't redacted. See
-  [Claude Desktop chat](#claude-desktop-chat).
+  there: a pasted key reaches the model, and other extensions' output isn't redacted.
+  In chat, let Claude call `request_secret` instead of pasting a key, and if you also use a
+  filesystem or shell extension, don't approve reads of files that hold secrets.
+- **Codex.** The guards run only after you trust them in `/hooks`. Codex lets an action
+  through when a hook crashes or times out, so the guards there don't fail closed. Codex
+  can't rewrite a tool result, so when output holds a stored secret AgentBlind blocks the
+  result and hands Codex the redacted copy instead.
+- **Cursor.** Cursor can replace only an MCP tool's output. A secret printed by a shell
+  command reaches the model; the read guard blocks the usual ways to print one (`cat .env`,
+  `printenv`, ...), and the hook tells the model not to repeat a value it saw. Whether
+  Cursor's hook answer "allow" skips Cursor's own approval of a command is not documented;
+  AgentBlind answers "allow" only when it has no objection.
+- **Relative paths.** Codex starts a plugin's server in the plugin's folder, and other
+  agents may start it in your home folder, so the server can't always tell which project
+  you mean. Then it refuses relative paths (and a `run_with_secrets` without `cwd`) and
+  asks for a full path, rather than write a `.env` somewhere else.
 - **Short values.** Values under 8 characters are hidden by AgentBlind's own tools
   (`view_masked`, `run_with_secrets`) but the hooks can't match them in other output.
   `agentblind set` warns about them.
@@ -257,14 +330,18 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 ## Layout
 
 ```
-.claude-plugin/plugin.json       plugin manifest (declares the MCP server)
-.claude-plugin/marketplace.json  lets the repo be added as a marketplace
+.claude-plugin/plugin.json       Claude Code plugin manifest (declares the MCP server)
+.claude-plugin/marketplace.json  lets the repo be added as a marketplace (Codex reads it too)
+.codex-plugin/plugin.json        Codex plugin manifest: codex/mcp.json, codex/hooks.json, skills/
+install.sh                       one-line installer for Cursor and Codex (installs uv if needed)
+scripts/install.py               what install.sh runs: Cursor config files, Codex plugin commands
 server/agentblind.py               MCP server + CLI (single uv script)
 server/run-server, run-server.cmd  find uv and start the server (POSIX / Windows)
 desktop/manifest.json            Claude Desktop extension manifest (.mcpb)
 scripts/build_mcpb.py            builds dist/agentblind.mcpb (stdlib; needs uv and npx)
 lib/find-uv.sh                   where the POSIX launchers look for uv
-hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction
+hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction (guard.py also
+                                 has codex-* and cursor-* modes)
 hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)
