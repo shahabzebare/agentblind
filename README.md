@@ -231,6 +231,28 @@ Just ask for the task. The agent handles the rest:
   text.
 - 💬 `/agentblind:add DB_PASSWORD production MySQL` stores a secret from the chat box, through
   the dialog.
+- 💬 `/agentblind:list` (or `/agentblind:list stripe` to filter) shows what is stored. In
+  Codex, Cursor or Claude Desktop, ask *"list my AgentBlind secrets"*: the agent calls
+  `list_secrets`. Either way you get names only, never values:
+
+  ```
+  Storage: OS keychain (keyring.backends.macOS.Keyring)
+  2 secret(s) (values are never shown):
+
+    OPENAI_API_KEY - chatbot
+      created 2026-12-01 10:02, updated 2026-12-05 09:12, last used 2026-12-09 13:00
+      in /Users/you/app/.env as OPENAI_API_KEY
+      in /Users/you/app/config.json as api_key
+
+    STRIPE_SECRET_KEY - Stripe test mode
+      created 2026-12-03 16:40, updated 2026-12-03 16:40, not used by AgentBlind yet
+      not in any file AgentBlind wrote
+  ```
+
+  "in" lines come from checking the files AgentBlind wrote against the secrets'
+  fingerprints, so they follow the files as they are now (a file you deleted is marked
+  `(missing)`). Values under 8 characters have no fingerprint, so for those the list shows
+  where AgentBlind last wrote them.
 
 ## What's inside
 
@@ -246,7 +268,7 @@ Just ask for the task. The agent handles the rest:
 | 🚫 **Read guard** (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
 | 🕶️ **Output redaction** (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see the security model). |
 | 🖼️ **Screen guard** (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
-| 📘 **Skill + `/agentblind:add` command** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys. |
+| 📘 **Skill + `/agentblind:add` and `/agentblind:list` commands** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
 
 The hooks run in Claude Code, Codex and Cursor, but each agent lets a hook do different
 things, so the protection differs:
@@ -308,7 +330,9 @@ Then do a live check in Claude Code with computer use:
 alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
 
 agentblind set OPENAI_API_KEY -d "chatbot"   # hidden prompt, value never echoed
-agentblind list                              # names only
+agentblind list                              # names, dates, files that use each one (never values)
+agentblind list stripe                       # only names or descriptions containing "stripe"
+agentblind list --json                       # the same, as JSON
 agentblind copy OPENAI_API_KEY               # clipboard, auto-cleared after 30s
 agentblind rename OLD NEW
 agentblind delete NAME
@@ -457,7 +481,7 @@ hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)
 skills/agentblind/SKILL.md         how the agent should handle secrets
-commands/add.md                  /agentblind:add
+commands/add.md, commands/list.md /agentblind:add, /agentblind:list
 docs/DESIGN.md                   architecture, decisions, test status, roadmap
 docs/assets/                     logo, banners, diagrams and the social preview image
 tests/                           unit tests: python3 -m unittest discover -s tests

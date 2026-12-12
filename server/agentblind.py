@@ -142,13 +142,14 @@ def store_secret(name: str, value: str, description: str = "") -> str:
         raise AgentBlindError("Empty value: nothing was stored.")
     STORE.set(name, value)
     data = bk.load_index()
-    now = time.strftime("%Y-%m-%d %H:%M")
+    now = bk.now_stamp()
     meta = data["secrets"].get(name, {})
     meta["description"] = description or meta.get("description", "")
     meta.setdefault("created", now)
     meta["updated"] = now
     meta["fps"] = bk.fingerprints(data, value)
     meta["fp_version"] = bk.FP_VERSION
+    meta["scannable"] = len(value) >= bk.MIN_REDACT_LEN  # list_secrets can find it in files
     data["secrets"][name] = meta
     bk.save_index(data)
     return short_warning(name, value)
@@ -484,21 +485,104 @@ _ENV_LINE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.]*)\s*=")
 
 
 # ============================================================== operations
-def op_list() -> str:
+SCAN_LIMIT = 256 * 1024  # bytes of each recorded file that list_secrets checks
+# KEY=[REDACTED:...], "key": "[REDACTED:...]", key: [REDACTED:...] after redaction.
+_REDACTED_KEY = re.compile(
+    r"(?:^|(?<=[\s{,(\[]))[\"']?([A-Za-z_][\w.\-]*)[\"']?\s*[:=]\s*[\"']?"
+    r"\[REDACTED:agentblind:([A-Za-z_][A-Za-z0-9_.-]{0,63})\]", re.M)
+
+
+def scan_files(data: dict) -> tuple:
+    """Which secrets each recorded file holds right now, worked out from fingerprints
+    (no value is read from the store). Returns ({name: {path: set(vars)}}, missing paths)."""
+    found, missing = {}, []
+    for path in data["files"]:
+        p = Path(path)
+        try:
+            with p.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                text = fh.read(SCAN_LIMIT)
+        except FileNotFoundError:
+            missing.append(path)
+            continue
+        except OSError:
+            continue
+        masked, hits = bk.redact(text, data)
+        for name in hits:
+            found.setdefault(name, {}).setdefault(path, set())
+        for var, name in _REDACTED_KEY.findall(masked):
+            if name in hits:
+                found[name][path].add(var)
+    return found, missing
+
+
+def collect_secrets(filter_text: str = "") -> dict:
+    """Everything list_secrets shows, as data. Names, descriptions, dates and paths only:
+    nothing in here is (or is derived from) a secret value."""
     data = bk.load_index()
     STORE._keyring()
-    lines = [f"Storage: {STORE.backend}"]
-    if data["secrets"]:
-        lines.append(f"{len(data['secrets'])} secret(s) (values are never shown):")
-        for name in sorted(data["secrets"]):
-            meta = data["secrets"][name]
-            desc = f" - {meta['description']}" if meta.get("description") else ""
-            lines.append(f"  {name}{desc} (updated {meta.get('updated', '?')})")
-    else:
+    scanned, missing = scan_files(data)
+    needle = (filter_text or "").strip().lower()
+    rows = []
+    for name in sorted(data["secrets"]):
+        meta = data["secrets"][name]
+        desc = meta.get("description", "")
+        if needle and needle not in name.lower() and needle not in desc.lower():
+            continue
+        where = {p: set(v) for p, v in scanned.get(name, {}).items()}
+        # A value too short to fingerprint can't be found by the scan: trust what
+        # AgentBlind recorded when it wrote it, for files that still exist.
+        if meta.get("scannable") is False or not meta.get("fps"):
+            for path, vars_ in (meta.get("used_in") or {}).items():
+                if path in data["files"] and path not in missing:
+                    where.setdefault(path, set()).update(vars_)
+        rows.append({
+            "name": name,
+            "description": desc,
+            "created": meta.get("created", ""),
+            "updated": meta.get("updated", ""),
+            "last_used": meta.get("last_used", ""),
+            "used_in": [{"file": p, "vars": sorted(v)} for p, v in sorted(where.items())],
+        })
+    return {
+        "storage": STORE.backend,
+        "total": len(data["secrets"]),
+        "filter": needle,
+        "secrets": rows,
+        "files": list(data["files"]),
+        "missing_files": missing,
+    }
+
+
+def op_list(filter_text: str = "") -> str:
+    info = collect_secrets(filter_text)
+    lines = [f"Storage: {info['storage']}"]
+    rows = info["secrets"]
+    if not info["total"]:
         lines.append("No secrets stored yet. Use request_secret to ask the user for one.")
-    if data["files"]:
+    elif not rows:
+        lines.append(f"No secret matches {info['filter']!r} ({info['total']} stored).")
+    else:
+        shown = (f"{len(rows)} of {info['total']} secret(s) match {info['filter']!r}"
+                 if info["filter"] else f"{len(rows)} secret(s)")
+        lines.append(f"{shown} (values are never shown):")
+        for r in rows:
+            lines.append("")
+            lines.append(f"  {r['name']}" + (f" - {r['description']}" if r["description"] else ""))
+            dates = [f"created {r['created'] or '?'}", f"updated {r['updated'] or '?'}",
+                     f"last used {r['last_used']}" if r["last_used"] else "not used by AgentBlind yet"]
+            lines.append("    " + ", ".join(dates))
+            if r["used_in"]:
+                for u in r["used_in"]:
+                    as_vars = f" as {', '.join(u['vars'])}" if u["vars"] else ""
+                    lines.append(f"    in {u['file']}{as_vars}")
+            else:
+                lines.append("    not in any file AgentBlind wrote")
+    if info["files"]:
+        lines.append("")
         lines.append("Files holding AgentBlind secrets (inspect with view_masked, never Read/cat):")
-        lines += [f"  {f}" for f in data["files"]]
+        lines += [f"  {f}" + (" (missing)" if f in info["missing_files"] else "")
+                  for f in info["files"]]
+    lines.append("")
     lines.append("Template placeholder syntax: {{agentblind:NAME}}")
     return "\n".join(lines)
 
@@ -568,6 +652,8 @@ def op_write_env(file: str, mapping: dict, create: bool = True, plain: Optional[
     data = bk.load_index()
     bk.record_file(data, path)
     bk.record_env_vars(data, mapping.keys())
+    for var, name in mapping.items():
+        bk.record_use(data, name, path, var)
     bk.save_index(data)
     parts = [f"{var}={bk.placeholder(mapping[var])}" if var in mapping else f"{var}=(plain)"
              for var in values]
@@ -612,6 +698,8 @@ def op_inject(template_path: str, output_path: str = "", escape: str = "none") -
     write_file(dst, bk.TEMPLATE_RE.sub(lambda m: vals[m.group(1)], text))
     data = bk.load_index()
     bk.record_file(data, dst)
+    for n in names:
+        bk.record_use(data, n, dst)
     bk.save_index(data)
     return (f"Injected {', '.join(names)} to {dst}. Don't open, edit or write that file yourself; "
             "change the template and inject again, and check it with view_masked."
@@ -651,6 +739,11 @@ def op_run(command: str, env: Optional[dict] = None, stdin_secret: str = "",
             return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
         code, out, err = f"timeout after {timeout_seconds}s", _s(exc.stdout), _s(exc.stderr)
 
+    data = bk.load_index()
+    for name in used:
+        bk.record_use(data, name)
+    bk.save_index(data)
+
     known = {**all_values(), **used}
 
     def clip(s):
@@ -675,6 +768,7 @@ def note_exposure(name: str) -> None:
     """Turn on the screen guard for this secret and get its OCR model ready."""
     data = bk.load_index()
     bk.record_exposure(data, name)
+    bk.record_use(data, name)
     bk.save_index(data)
     uv = bk.find_uv()
     guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
@@ -747,9 +841,11 @@ def serve() -> None:
         return await anyio.to_thread.run_sync(lambda: fn(*args))
 
     @mcp.tool()
-    def list_secrets() -> str:
-        """List stored secret names, descriptions and the files that hold them. Never returns values."""
-        return op_list()
+    def list_secrets(filter: str = "") -> str:
+        """List stored secrets: name, description, when each was created, updated and last
+        used, and which files (and variables) hold it. Never returns values. `filter` keeps
+        only secrets whose name or description contains it (case-insensitive)."""
+        return op_list(filter)
 
     @mcp.tool()
     async def request_secret(name: str, description: str = "", overwrite: bool = False) -> str:
@@ -827,7 +923,9 @@ def main(argv=None) -> int:
     s.add_argument("-d", "--description", default="")
     s.add_argument("--stdin", action="store_true", help="read the value from stdin")
     s.add_argument("--dialog", action="store_true", help="use the GUI dialog")
-    sub.add_parser("list", help="list secret names")
+    ls = sub.add_parser("list", help="list secrets: names, dates and where they are used (never values)")
+    ls.add_argument("filter", nargs="?", default="", help="only names or descriptions containing this")
+    ls.add_argument("--json", action="store_true", help="print JSON (names, dates and paths only)")
     d = sub.add_parser("delete", help="delete a secret")
     d.add_argument("name")
     r = sub.add_parser("rename", help="rename a secret")
@@ -860,14 +958,22 @@ def main(argv=None) -> int:
             if warn:
                 print(warn, file=sys.stderr)
         elif a.cmd == "list":
-            print(op_list())
+            if a.json:
+                print(json.dumps(collect_secrets(a.filter), indent=2))
+            else:
+                print(op_list(a.filter))
         elif a.cmd == "delete":
             print(op_delete(a.name))
         elif a.cmd == "rename":
             value = require_value(a.old)
             validate_name(a.new)
-            desc = bk.load_index()["secrets"].get(a.old, {}).get("description", "")
-            store_secret(a.new, value, desc)
+            old_meta = dict(bk.load_index()["secrets"].get(a.old, {}))
+            store_secret(a.new, value, old_meta.get("description", ""))
+            data = bk.load_index()
+            for key in ("created", "last_used", "used_in"):
+                if key in old_meta:
+                    data["secrets"][a.new][key] = old_meta[key]
+            bk.save_index(data)
             delete_secret(a.old)
             print(f"Renamed {a.old} -> {a.new}.")
         elif a.cmd == "copy":

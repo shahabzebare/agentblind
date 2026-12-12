@@ -1,6 +1,6 @@
 {
   "name": "agentblind",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Let AI agents set up API keys without seeing them: keychain storage, hidden-input dialogs, .env and template injection, and guards that block or redact leaks.",
   "author": { "name": "Shahab Zebari" },
   "homepage": "https://github.com/shahabzebare/agentblind",

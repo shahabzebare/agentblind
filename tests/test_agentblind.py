@@ -126,6 +126,99 @@ class TestEscapedAndShortValues(Base):
         self.assertGreater(len(meta["fps"]), 1)
 
 
+class TestListSecrets(Base):
+    """`list_secrets` / `agentblind list`: names, dates and where each secret is used."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = self.dir / ".env"
+        srv.op_write_env(str(self.env), {"LLM_KEY": "LONG_KEY", "DB_PASS": "WEIRD_PW",
+                                         "PIN": "SHORT_PW"}, plain={"APP_ENV": "local"})
+        tpl = self.dir / "config.json.agentblind"
+        tpl.write_text('{\n  "llm": {"api_key": "{{agentblind:LONG_KEY}}"},\n'
+                       '  "url": "postgres://u:{{agentblind:WEIRD_PW}}@h/db"\n}\n')
+        srv.op_inject(str(tpl), escape="json")
+        self.config = self.dir / "config.json"
+        srv.store_secret("UNUSED_TOKEN", "ghp_" + "x" * 30, "never written anywhere")
+
+    def rows(self, filter_text=""):
+        return {r["name"]: r for r in srv.collect_secrets(filter_text)["secrets"]}
+
+    def where(self, row):
+        return {u["file"]: u["vars"] for u in row["used_in"]}
+
+    def test_never_shows_a_value(self):
+        text = srv.op_list()
+        self.assertNoValues(text)
+        self.assertNoValues(json.dumps(srv.collect_secrets()))
+        for name in ("LONG_KEY", "WEIRD_PW", "SHORT_PW", "UNUSED_TOKEN"):
+            self.assertIn(name, text)
+
+    def test_shows_files_and_variables(self):
+        rows = self.rows()
+        env, cfg = bk.norm(self.env), bk.norm(self.config)
+        self.assertEqual(self.where(rows["LONG_KEY"]), {env: ["LLM_KEY"], cfg: ["api_key"]})
+        self.assertEqual(self.where(rows["WEIRD_PW"]), {env: ["DB_PASS"], cfg: []})
+        # Too short to fingerprint: comes from what write_env recorded.
+        self.assertEqual(self.where(rows["SHORT_PW"]), {env: ["PIN"]})
+        self.assertEqual(rows["UNUSED_TOKEN"]["used_in"], [])
+        self.assertEqual(rows["UNUSED_TOKEN"]["last_used"], "")
+        self.assertTrue(rows["LONG_KEY"]["last_used"])
+        self.assertTrue(rows["LONG_KEY"]["created"])
+
+    def test_scan_follows_the_file_not_the_record(self):
+        # The user edits the .env by hand and removes the key: the list follows the file.
+        self.env.write_text("APP_ENV=local\n")
+        rows = self.rows()
+        self.assertNotIn(bk.norm(self.env), self.where(rows["LONG_KEY"]))
+        # A short value can't be found by fingerprint, so its recorded entry still counts
+        # while the file exists (the documented limit).
+        self.assertIn(bk.norm(self.env), self.where(rows["SHORT_PW"]))
+
+    def test_missing_files_are_marked(self):
+        self.env.unlink()
+        info = srv.collect_secrets()
+        self.assertEqual(info["missing_files"], [bk.norm(self.env)])
+        self.assertIn("(missing)", srv.op_list())
+        self.assertNotIn(bk.norm(self.env), self.where(self.rows()["SHORT_PW"]))
+
+    def test_filter(self):
+        self.assertEqual(sorted(self.rows("pw")), ["SHORT_PW", "WEIRD_PW"])
+        self.assertEqual(sorted(self.rows("never written")), ["UNUSED_TOKEN"])
+        self.assertIn("No secret matches", srv.op_list("nothing-like-this"))
+
+    def test_run_copy_and_rename_keep_metadata(self):
+        data = bk.load_index()
+        data["secrets"]["UNUSED_TOKEN"].pop("last_used", None)
+        bk.save_index(data)
+        srv.op_run("true", env={"T": "UNUSED_TOKEN"}, cwd=str(self.dir))
+        self.assertTrue(self.rows()["UNUSED_TOKEN"]["last_used"])
+        before = self.rows()["LONG_KEY"]
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(srv.main(["rename", "LONG_KEY", "LLM_API_KEY"]), 0)
+        after = self.rows()["LLM_API_KEY"]
+        self.assertEqual(after["created"], before["created"])
+        self.assertEqual(after["used_in"], before["used_in"])
+        self.assertNotIn("LONG_KEY", self.rows())
+
+    def test_cli_json(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(srv.main(["list", "--json", "LONG"]), 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual([r["name"] for r in out["secrets"]], ["LONG_KEY"])
+        self.assertNoValues(buf.getvalue())
+
+    def test_slash_command_preapproves_only_list_secrets(self):
+        text = (ROOT / "commands" / "list.md").read_text(encoding="utf-8")
+        self.assertIn("allowed-tools: mcp__plugin_agentblind_agentblind__list_secrets\n", text)
+        self.assertIn("list_secrets", text)
+
+
 class TestNoInPlaceInject(Base):
     """H4: never fill a file in place."""
 
