@@ -1,53 +1,91 @@
-# AgentBlind
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <img alt="AgentBlind: let AI agents set up API keys without ever seeing them" src="docs/assets/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-[![Tests](https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml/badge.svg)](https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml)
+<p align="center">
+  <a href="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml/badge.svg"></a>
+  <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-8B7CFF">
+  <img alt="Claude Code, Codex, Cursor, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20Claude%20Desktop-3EE6D1">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+</p>
 
-Let AI agents set up API keys without ever seeing them.
+<p align="center">
+  <b>Your agent handles the name. AgentBlind handles the key.</b>
+</p>
 
-Coding agents such as Claude Code, Codex and Cursor often stop at "paste your API key here", or refuse to
-type a key during computer use, because anything you paste into the chat goes into the
-model's context and transcript. AgentBlind removes that step. You store each secret once, in
-a hidden dialog or your own terminal, and it lands in your OS keychain. The agent works
-only with the secret's **name**, and AgentBlind's tools put the real value where it needs
-to go.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#what-each-agent-gets">What each agent gets</a> ·
+  <a href="#security-model-read-this">Security model</a> ·
+  <a href="docs/DESIGN.md">Design notes</a>
+</p>
 
-```
- You ──(hidden dialog / your terminal)──▶ OS keychain
-                                              │ value
- Agent ── write_env(OPENAI_API_KEY) ──▶ AgentBlind MCP ──▶ .env · config file · CLI · focused field
-   ▲                                          │
-   └────────── "done" (names only) ◀──────────┘
-```
+---
 
-## What's inside
+Coding agents such as Claude Code, Codex and Cursor often stop at *"paste your API key
+here"*, or refuse to type a key during computer use, because anything you paste into the
+chat goes into the model's context and transcript.
 
-| Part | What it does |
-| --- | --- |
-| MCP server (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. |
-| Prompt guard (hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
-| Read guard (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
-| Output redaction (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see below). |
-| Screen guard (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
-| Skill + `/agentblind:add` and `/agentblind:list` commands | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
+**AgentBlind removes that step.** You store each secret once, in a hidden dialog or your
+own terminal, and it lands in your OS keychain. The agent works only with the secret's
+**name**, and AgentBlind's tools put the real value where it needs to go.
 
-The hooks run in Claude Code, Codex and Cursor, but each agent lets a hook do different
-things, so the protection differs. See [What each agent gets](#what-each-agent-gets).
+|  | Without AgentBlind | With AgentBlind |
+| --- | --- | --- |
+| 🔑 **Adding a key** | "Paste your Stripe key here", and the key is now in the chat transcript | The agent calls `request_secret`, a hidden dialog pops up on your screen, the key goes to your keychain |
+| 📄 **Writing `.env`** | The agent types the value into the file | `write_env` writes it; the agent only says `STRIPE_KEY` |
+| 👀 **Checking the file** | `cat .env` prints every key into the context | Blocked, or shown as `[REDACTED:agentblind:STRIPE_KEY]` |
+| 🖱️ **Computer use** | The agent refuses to type the key, or a screenshot shows it | `paste_secret` fills the focused field, and offline OCR blacks the key out of the next screenshots |
+| 💬 **A key pasted by mistake** | Sent to the model | Blocked before it's sent, saved to the keychain, and you're told its name |
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
+  <img alt="You type a secret into a hidden dialog and it goes to the OS keychain. The agent calls AgentBlind's MCP tools with the secret's name only. AgentBlind writes the value to a .env file, a config file, a command's environment or the focused field, and answers the agent with names only." src="docs/assets/how-it-works-light.svg" width="100%">
+</picture>
+
+1. **You store a secret once.** In a hidden dialog the agent opens with `request_secret`,
+   or in your own terminal with `agentblind set`. The value goes straight to your OS
+   keychain.
+2. **The agent uses it by name.** It calls `write_env`, `inject_template`,
+   `run_with_secrets` or `paste_secret` with names like `STRIPE_KEY`. AgentBlind reads
+   the value from the keychain and puts it where it's needed.
+3. **Nothing comes back but names.** No tool, hook, log or error ever returns a secret
+   value. Hooks catch the accidents: a key pasted into the chat, `cat .env`, a secret in
+   a command's output, a key on a screenshot.
 
 ## Install
 
 | Agent | How |
 | --- | --- |
-| Claude Code (CLI, or the Code tab of the desktop app) | `/plugin marketplace add shahabzebare/agentblind`, then `/plugin install agentblind@agentblind` |
-| Codex CLI | `codex plugin marketplace add shahabzebare/agentblind`, then `codex plugin add agentblind@agentblind`, then trust the hooks in `/hooks` |
-| Cursor | one line in a terminal: `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
-| Claude Desktop chat | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
-| Other MCP agents | register the MCP server by hand (below) |
+| **Claude Code** (CLI, or the Code tab of the desktop app) | `/plugin marketplace add shahabzebare/agentblind`, then `/plugin install agentblind@agentblind` |
+| **Codex CLI** | `codex plugin marketplace add shahabzebare/agentblind`, then `codex plugin add agentblind@agentblind`, then trust the hooks in `/hooks` |
+| **Cursor** | `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
+| **Claude Desktop chat** | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
+| **Other MCP agents** | register the MCP server by hand ([below](#other-agents-windsurf-)) |
 
-**Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs the
-server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-automatically. If you don't have it, the installer (`install.sh`, for Cursor and Codex)
-offers to install it for you with Astral's official installer. The Claude Desktop extension
-doesn't need it: it uses Claude Desktop's own uv. The hooks need only Python 3.8+ or uv.
+> [!NOTE]
+> **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs
+> the server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
+> automatically. The installer (`install.sh`, for Cursor and Codex) offers to install it
+> for you. The Claude Desktop extension doesn't need it. On Windows, the Claude Code hooks
+> run in Git Bash, so install [Git for Windows](https://git-scm.com/downloads/win).
+
+<details>
+<summary><b>More on requirements</b>: how uv and Python are found, and what happens without them</summary>
+
+<br>
+
+uv runs the server and installs its three Python dependencies automatically. If you don't
+have it, the installer (`install.sh`, for Cursor and Codex) offers to install it for you
+with Astral's official installer. The Claude Desktop extension doesn't need it: it uses
+Claude Desktop's own uv. The hooks need only Python 3.8+ or uv.
+
 The hooks and the MCP server find uv even when it isn't on the agent's `PATH` (an app
 started from the Dock often doesn't see `~/.local/bin`, where uv installs): they also look
 in `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. On Windows the
@@ -56,7 +94,9 @@ Claude Code hooks run in Git Bash, so install [Git for Windows](https://git-scm.
 If neither Python 3 nor uv can be found, the hooks don't lock you out. Every message gets
 a warning that AgentBlind isn't protecting the session, and a message that looks like it
 holds a key is still blocked. If a guard is installed but fails or times out, it blocks
-in Claude Code and Cursor (see the security model).
+in Claude Code and Cursor (see the [security model](#security-model-read-this)).
+
+</details>
 
 ### Claude Code
 
@@ -67,10 +107,8 @@ In Claude Code:
 /plugin install agentblind@agentblind
 ```
 
-To try it without publishing: `claude --plugin-dir /path/to/agentblind`
-
 The Code tab of the Claude desktop app is Claude Code, so the same two commands install it
-there, hooks included.
+there, hooks included. To try it without publishing: `claude --plugin-dir /path/to/agentblind`
 
 ### Codex
 
@@ -82,11 +120,18 @@ codex plugin add agentblind@agentblind
 ```
 
 (or type `/plugins` inside Codex and install **agentblind** from there). Then start Codex,
-type **`/hooks`** and trust AgentBlind's three hooks. **Codex skips a plugin's hooks until
-you trust them**, so until you do you get the MCP server and the skill, but no guards. Codex
-asks again after an update changes a hook.
+type **`/hooks`** and trust AgentBlind's three hooks.
 
-No uv yet? This one line installs uv (it asks first) and then runs the two commands above:
+> [!IMPORTANT]
+> **Codex skips a plugin's hooks until you trust them**, so until you do you get the MCP
+> server and the skill, but no guards. Codex asks again after an update changes a hook.
+
+<details>
+<summary>No uv yet? Updating, removing, and Windows</summary>
+
+<br>
+
+This one line installs uv (it asks first) and then runs the two commands above:
 
 ```bash
 curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- codex
@@ -97,6 +142,8 @@ To update: `codex plugin marketplace upgrade agentblind`. To remove:
 works on macOS and Linux; Windows isn't supported yet. If you added AgentBlind to
 `~/.codex/config.toml` by hand before, remove that `[mcp_servers.agentblind]` section.
 
+</details>
+
 ### Cursor
 
 In a terminal (macOS or Linux):
@@ -105,7 +152,15 @@ In a terminal (macOS or Linux):
 curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- cursor
 ```
 
-Then restart Cursor. The installer:
+Then restart Cursor. Cursor is now called Grok Build. It still reads `~/.cursor`, so this
+works there too.
+
+<details>
+<summary>What the installer does, updating, removing, and Windows</summary>
+
+<br>
+
+The installer:
 
 1. installs uv if you don't have it (it asks first; add `--yes` to skip the question),
 2. copies AgentBlind to `~/.agentblind/app` and prepares the server's Python packages,
@@ -116,12 +171,12 @@ Run the same line again to update. To remove it, add `--uninstall`
 (`... | sh -s -- cursor --uninstall`); your stored secrets stay. From a clone, run
 `./install.sh cursor` instead. You can install both at once: `sh -s -- cursor codex`.
 
-Cursor is now called Grok Build. It still reads `~/.cursor`, so this works there too.
-
 **Windows:** the installer is a shell script, and Cursor runs hooks through PowerShell, so
 for now add only the MCP server by hand: clone this repo and put
 `"command": "C:\\path\\to\\agentblind\\server\\run-server.cmd", "args": ["serve"]` under
 `mcpServers.agentblind` in `%USERPROFILE%\.cursor\mcp.json` (untested).
+
+</details>
 
 ### Claude Desktop chat
 
@@ -131,6 +186,10 @@ from the latest release and double-click it (or drag it into the Claude window, 
 what the extension does and installs it. No Terminal, config file, uv or Python is needed:
 Claude Desktop runs the server with its own uv, which fetches Python and the three
 dependencies on first start (this takes a little while, once).
+
+> [!WARNING]
+> Claude Desktop chat has no hooks, so you get the MCP tools but **none of the guards**.
+> Let Claude call `request_secret` instead of pasting a key into the chat.
 
 The extension uses the same keychain entries and `~/.agentblind` index as the other
 installs, so a secret stored in one is available in the others. It's built for macOS and
@@ -156,54 +215,23 @@ instructions work everywhere; the guards need the agent's hooks, so you get the 
 Give the tools full file paths: AgentBlind can't always tell which folder the agent is
 working in, and then it refuses a relative path rather than write to the wrong place.
 
-### What each agent gets
-
-| Protection | Claude Code | Codex | Cursor | Claude Desktop chat |
-| --- | --- | --- | --- | --- |
-| The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | yes | yes | yes | yes |
-| Skill (how to work with secrets) | yes | yes | no (the server's built-in instructions only) | no (same) |
-| A key pasted into the chat is blocked and stored | yes | yes | yes | **no** |
-| Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | yes | yes | yes | **no** |
-| File reads of protected files are blocked | yes (`Read`, `Grep`) | via the shell only (Codex reads files with shell commands) | yes, and also any file whose content holds a stored secret | **no** |
-| A stored secret in a tool's output is hidden | every tool, including failed commands | shell commands and MCP tools | **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | **no** |
-| Screen guard for computer use | yes | no | no | no |
-| A guard that crashes or times out blocks the action | yes | **no**: Codex lets the action through | yes (`failClosed`) | n/a |
-
-In Codex, the guards run only after you trust them in `/hooks`.
-
-### The CLI (for you, in your own terminal)
-
-```bash
-alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
-
-agentblind set OPENAI_API_KEY -d "chatbot"   # hidden prompt, value never echoed
-agentblind list                              # names, dates, files that use each one (never values)
-agentblind list stripe                      # only names or descriptions containing "stripe"
-agentblind list --json                       # the same, as JSON
-agentblind copy OPENAI_API_KEY               # clipboard, auto-cleared after 30s
-agentblind rename OLD NEW
-agentblind delete NAME
-agentblind doctor                            # checks keychain, dialog, clipboard
-agentblind screen-test shot.png              # test the screen guard on a screenshot
-```
-
 ## Using it
 
 Just ask for the task. The agent handles the rest:
 
-- *"Add my Stripe key to the Laravel .env"*: the agent calls `request_secret`, a dialog
+- 🔑 *"Add my Stripe key to the Laravel .env"*: the agent calls `request_secret`, a dialog
   pops up on your screen, and you paste the key there. Then `write_env` writes it.
-- *"Log the GitHub CLI in"*: `run_with_secrets("gh auth login --with-token", stdin_secret="GITHUB_TOKEN")`.
-- *"Fill in config/services.json"*: the agent writes `config/services.json.agentblind` with
+- 🐙 *"Log the GitHub CLI in"*: `run_with_secrets("gh auth login --with-token", stdin_secret="GITHUB_TOKEN")`.
+- 🧩 *"Fill in config/services.json"*: the agent writes `config/services.json.agentblind` with
   `{{agentblind:MAPS_API_KEY}}` placeholders, then calls `inject_template`, which writes
   `config/services.json`. Templates are never filled in place (see the security model).
-- *Computer use, "paste my OpenAI key into the app's settings"*: the agent clicks the
+- 🖱️ *Computer use, "paste my OpenAI key into the app's settings"*: the agent clicks the
   field, then calls `paste_secret`. The clipboard is restored right after, and the screen
   guard blacks out the key in the screenshots that follow, even if the field shows plain
   text.
-- `/agentblind:add DB_PASSWORD production MySQL` stores a secret from the chat box, through
+- 💬 `/agentblind:add DB_PASSWORD production MySQL` stores a secret from the chat box, through
   the dialog.
-- `/agentblind:list` (or `/agentblind:list stripe` to filter) shows what is stored. In
+- 💬 `/agentblind:list` (or `/agentblind:list stripe` to filter) shows what is stored. In
   Codex, Cursor or Claude Desktop, ask *"list my AgentBlind secrets"*: the agent calls
   `list_secrets`. Either way you get names only, never values:
 
@@ -226,6 +254,40 @@ Just ask for the task. The agent handles the rest:
   `(missing)`). Values under 8 characters have no fingerprint, so for those the list shows
   where AgentBlind last wrote them.
 
+## What's inside
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/guards-dark.svg">
+  <img alt="Four guards: 1, the prompt guard on chat messages; 2, the read guard on tool calls; 3, output redaction and 4, the screen guard on tool output and screenshots." src="docs/assets/guards-light.svg" width="100%">
+</picture>
+
+| Part | What it does |
+| --- | --- |
+| 🧰 **MCP server** (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. |
+| 💬 **Prompt guard** (hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
+| 🚫 **Read guard** (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
+| 🕶️ **Output redaction** (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see the security model). |
+| 🖼️ **Screen guard** (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
+| 📘 **Skill + `/agentblind:add` and `/agentblind:list` commands** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
+
+The hooks run in Claude Code, Codex and Cursor, but each agent lets a hook do different
+things, so the protection differs:
+
+### What each agent gets
+
+| Protection | Claude Code | Codex | Cursor | Claude Desktop chat |
+| --- | :---: | :---: | :---: | :---: |
+| The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | ✅ | ✅ | ✅ | ✅ |
+| Skill (how to work with secrets) | ✅ | ✅ | ➖ server's built-in instructions only | ➖ same |
+| A key pasted into the chat is blocked and stored | ✅ | ✅ | ✅ | ❌ |
+| Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | ✅ | ✅ | ✅ | ❌ |
+| File reads of protected files are blocked | ✅ `Read`, `Grep` | ⚠️ via the shell only (Codex reads files with shell commands) | ✅ and also any file whose content holds a stored secret | ❌ |
+| A stored secret in a tool's output is hidden | ✅ every tool, including failed commands | ✅ shell commands and MCP tools | ⚠️ **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | ❌ |
+| Screen guard for computer use | ✅ | ❌ | ❌ | ❌ |
+| A guard that crashes or times out blocks the action | ✅ | ❌ Codex lets the action through | ✅ `failClosed` | n/a |
+
+In Codex, the guards run only after you trust them in `/hooks`.
+
 ## Screen guard (computer use)
 
 A pasted key can show in plain text if the app's field doesn't mask it, and computer use
@@ -245,7 +307,10 @@ sends screenshots to the model. The screen guard closes that gap:
 **Cost:** about 1.5–3 seconds per screenshot while the guard is active, and nothing
 otherwise. The first run installs the OCR engine, a one-time ~500 MB download.
 
-**Check it on your machine:**
+<details>
+<summary><b>Check it on your machine</b></summary>
+
+<br>
 
 ```bash
 agentblind screen-test ~/Desktop/some-screenshot.png   # writes some-screenshot.redacted.png
@@ -257,10 +322,29 @@ Then do a live check in Claude Code with computer use:
    exactly what text is in the document."* It should describe a black "hidden by AgentBlind"
    box, not the value.
 
+</details>
+
+## The CLI (for you, in your own terminal)
+
+```bash
+alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
+
+agentblind set OPENAI_API_KEY -d "chatbot"   # hidden prompt, value never echoed
+agentblind list                              # names, dates, files that use each one (never values)
+agentblind list stripe                       # only names or descriptions containing "stripe"
+agentblind list --json                       # the same, as JSON
+agentblind copy OPENAI_API_KEY               # clipboard, auto-cleared after 30s
+agentblind rename OLD NEW
+agentblind delete NAME
+agentblind doctor                            # checks keychain, dialog, clipboard
+agentblind screen-test shot.png              # test the screen guard on a screenshot
+```
+
 ## Security model: read this
 
-AgentBlind keeps secret values out of the model's context **by default and against
-accidents**. It is not a sandbox against a deliberately hostile agent.
+> [!CAUTION]
+> AgentBlind keeps secret values out of the model's context **by default and against
+> accidents**. It is not a sandbox against a deliberately hostile agent.
 
 - An agent with unrestricted shell access could still work around the guards, for
   example with a script that sends a key somewhere. The guards are pattern-based. Keep
@@ -270,6 +354,15 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
   history. Rotate the key if that matters to you.
 - The output-replacing hooks change only what the model sees. Per Claude Code's docs,
   telemetry such as OpenTelemetry spans records the tool's original output.
+- **Fail closed.** The prompt and read guards set `onFailure: "block"` (Claude Code
+  v2.1.295 or later): if the hook can't run, crashes or times out, the message or command
+  is blocked rather than let through. If output redaction itself fails, the output is hidden.
+
+<details>
+<summary><b>The full list</b>: screen guard limits, clipboard history, storage, failing commands, files Claude touched, Claude Desktop, Codex, Cursor, relative paths, short values</summary>
+
+<br>
+
 - The screen guard is OCR-based. It was tested on rendered and real (Linux/GTK)
   screenshots, including small, dark, JPEG, downscaled and truncated text. It is not yet
   tested inside a live macOS/Windows computer-use session, so run the live check above
@@ -283,9 +376,6 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 - `~/.agentblind/index.json` holds names and keyed fingerprints for redaction, never values.
   The fingerprint key is in the same file, so anyone who can read it could test guesses
   offline. That is harmless for random API keys but not for short, guessable passwords.
-- **Fail closed.** The prompt and read guards set `onFailure: "block"` (Claude Code
-  v2.1.295 or later): if the hook can't run, crashes or times out, the message or command
-  is blocked rather than let through. If output redaction itself fails, the output is hidden.
 - **Failing commands.** Claude Code sends a failed command's output through a hook event
   that can't rewrite it. So while secrets are stored, AgentBlind runs each Bash command
   with an exit trap: it always exits 0, and a failure ends with `[exit code N]` on stderr.
@@ -317,7 +407,14 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
   (`view_masked`, `run_with_secrets`) but the hooks can't match them in other output.
   `agentblind set` warns about them.
 
+</details>
+
 ## Platform notes
+
+<details>
+<summary><b>macOS, Claude Desktop extension, Windows, Linux</b></summary>
+
+<br>
 
 - **macOS:** if `/plugin` or `/mcp` shows the agentblind MCP server as failed, open its
   log (the path is shown there). `uv was not found` means uv isn't installed in any of the
@@ -337,7 +434,14 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
   or `kdialog`, and clipboard and paste need `xclip`/`xsel`/`wl-clipboard` plus `xdotool`
   (X11) or `wtype` (Wayland).
 
+</details>
+
 ## Settings (environment variables)
+
+<details>
+<summary><b>All settings</b></summary>
+
+<br>
 
 | Variable | Effect |
 | --- | --- |
@@ -351,7 +455,14 @@ accidents**. It is not a sandbox against a deliberately hostile agent.
 | `AGENTBLIND_SCREEN_WINDOW_MIN` | How long the guard stays on after a paste or copy. Default `60` |
 | `AGENTBLIND_SCREEN_STRICT=off` | Only cover lines that match a stored secret, not unreadable or random-looking text |
 
-## Layout
+</details>
+
+## Development
+
+<details>
+<summary><b>Repository layout, tests and building the extension</b></summary>
+
+<br>
 
 ```
 .claude-plugin/plugin.json       Claude Code plugin manifest (declares the MCP server)
@@ -372,6 +483,7 @@ lib/agentblind_common.py           shared stdlib helpers (no secret access)
 skills/agentblind/SKILL.md         how the agent should handle secrets
 commands/add.md, commands/list.md /agentblind:add, /agentblind:list
 docs/DESIGN.md                   architecture, decisions, test status, roadmap
+docs/assets/                     logo, banners, diagrams and the social preview image
 tests/                           unit tests: python3 -m unittest discover -s tests
 .github/workflows/tests.yml      CI: tests on Linux and macOS, plugin validation, .mcpb build
 .github/workflows/release.yml    attaches agentblind.mcpb to each published release
@@ -386,6 +498,12 @@ To build the extension yourself: `python3 scripts/build_mcpb.py --smoke` (needs 
 Node's `npx`). Publishing a GitHub release whose tag matches the version in `plugin.json`
 (for example `v0.4.0`) attaches `agentblind.mcpb` to it automatically.
 
+</details>
+
 ## License
 
-MIT
+[MIT](LICENSE)
+
+<p align="center">
+  <img alt="" src="docs/assets/logo.svg" width="48">
+</p>

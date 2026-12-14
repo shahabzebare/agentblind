@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="AgentBlind logo"><title>AgentBlind</title><defs><linearGradient id="ab-t" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#22244A"/><stop offset="1" stop-color="#0E0F24"/></linearGradient>
+<linearGradient id="ab-g" x1="8" y1="30" x2="120" y2="98" gradientUnits="userSpaceOnUse">
+<stop offset="0" stop-color="#8B7CFF"/><stop offset="1" stop-color="#3EE6D1"/></linearGradient>
+<mask id="ab-m" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
+<path d="M10 64C33 19 95 19 118 64C95 109 33 109 10 64Z" fill="#fff"/><g fill="#000"><rect x="0" y="38.5" width="128" height="5"/><rect x="0" y="51" width="128" height="5"/><rect x="0" y="72" width="128" height="5"/><rect x="0" y="84.5" width="128" height="5"/></g>
+<circle cx="64" cy="64" r="25" fill="#000"/><circle cx="64" cy="64" r="20" fill="#fff"/>
+<path d="M64 48a10.5 10.5 0 0 1 5.9 19.2L72.5 80h-17l2.6-12.8A10.5 10.5 0 0 1 64 48Z" fill="#000"/></mask></defs><rect width="128" height="128" rx="30" fill="url(#ab-t)"/><rect x="1" y="1" width="126" height="126" rx="29" fill="none" stroke="#8B7CFF" stroke-opacity=".35" stroke-width="2"/><rect width="128" height="128" fill="url(#ab-g)" mask="url(#ab-m)"/></svg>
