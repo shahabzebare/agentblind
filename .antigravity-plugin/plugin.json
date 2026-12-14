@@ -1,0 +1,16 @@
+{
+  "name": "agentblind",
+  "displayName": "AgentBlind",
+  "version": "0.7.0",
+  "description": "Let AI agents set up API keys without seeing them: keychain storage, hidden-input dialogs, .env and template injection, and guards that block or redact leaks.",
+  "author": "Shahab Zebari",
+  "homepage": "https://github.com/shahabzebare/agentblind",
+  "repository": "https://github.com/shahabzebare/agentblind",
+  "license": "MIT",
+  "keywords": ["secrets", "api-keys", "security", "keychain", "env"],
+  "logo": "docs/assets/logo-512.png",
+  "suggestedPrompts": [
+    "Put my OpenAI key in .env without showing it to you",
+    "List my AgentBlind secrets"
+  ]
+}

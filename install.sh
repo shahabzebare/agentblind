@@ -1,8 +1,9 @@
 #!/bin/sh
-# AgentBlind installer for Cursor and Codex (macOS and Linux).
+# AgentBlind installer for Cursor, Codex and Antigravity (macOS and Linux).
 #
 #   curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- cursor
 #   curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- codex
+#   curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- antigravity
 #
 # 1. Finds uv, which runs AgentBlind. If it's missing, offers to install it with Astral's
 #    official installer (https://docs.astral.sh/uv/). --yes skips the question.
@@ -21,13 +22,13 @@ for arg in "$@"; do
     case "$arg" in
         -y|--yes) yes=1 ;;
         -h|--help)
-            sed -n '2,13p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
-            echo "Usage: install.sh cursor|codex [cursor|codex] [--uninstall] [--yes]"
+            sed -n '2,14p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+            echo "Usage: install.sh cursor|codex|antigravity [...] [--uninstall] [--yes]"
             exit 0 ;;
     esac
 done
 if [ $# -eq 0 ]; then
-    echo "Usage: install.sh cursor|codex [cursor|codex] [--uninstall] [--yes]" >&2
+    echo "Usage: install.sh cursor|codex|antigravity [...] [--uninstall] [--yes]" >&2
     echo "Example: curl -LsSf https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- cursor" >&2
     exit 2
 fi

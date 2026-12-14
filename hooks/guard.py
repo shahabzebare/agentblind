@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentBlind hooks for Claude Code, Codex and Cursor (stdlib only, never touches secret values).
+"""AgentBlind hooks for Claude Code, Codex, Cursor and Antigravity (stdlib only, never touches secret values).
 
 Claude Code (hooks/hooks.json):
   guard.py pre     PreToolUse:  block commands/reads that would print secret material
@@ -13,6 +13,11 @@ copy as the replacement.
 Cursor (written to ~/.cursor/hooks.json by scripts/install.py): cursor-shell
 (beforeShellExecution), cursor-read (beforeReadFile), cursor-post (postToolUse),
 cursor-prompt (beforeSubmitPrompt). Cursor can only replace MCP tool output.
+
+Antigravity (hooks.json at the plugin root): antigravity-pre (PreToolUse), antigravity-post
+(PostToolUse, which can replace any tool's result) and antigravity-prompt (PreInvocation:
+Antigravity has no prompt-submit hook, so this checks the latest user message before each
+model call, stops the call, and locks the conversation, because the message stays in it).
 """
 
 import json
@@ -62,13 +67,15 @@ PRINTERS = re.compile(r"\b(?:echo|printf|printenv|print|Write-Output|Write-Host|
 
 
 # Who a blocked chat message was not sent to, per client.
-AGENT = {"claude": "Claude", "codex": "Codex", "cursor": "the AI model"}
+AGENT = {"claude": "Claude", "codex": "Codex", "cursor": "the AI model", "antigravity": "the AI model"}
 
 MODES = {
     "pre": ("claude", "pre"), "post": ("claude", "post"), "prompt": ("claude", "prompt"),
     "codex-pre": ("codex", "pre"), "codex-post": ("codex", "post"), "codex-prompt": ("codex", "prompt"),
     "cursor-shell": ("cursor", "pre"), "cursor-read": ("cursor", "read"),
     "cursor-post": ("cursor", "post"), "cursor-prompt": ("cursor", "prompt"),
+    "antigravity-pre": ("antigravity", "pre"), "antigravity-post": ("antigravity", "post"),
+    "antigravity-prompt": ("antigravity", "prompt"),
 }
 
 
@@ -84,6 +91,9 @@ def deny(reason: str, client: str = "claude") -> int:
             "user_message": f"AgentBlind blocked this: {reason}",
             "agent_message": f"AgentBlind blocked this: {reason} {ALTERNATIVES}",
         })
+    if client == "antigravity":
+        # Antigravity parses hook output strictly: only documented keys.
+        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
     # Codex reads Claude Code's PreToolUse output format.
     return emit({
         "hookSpecificOutput": {
@@ -96,9 +106,13 @@ def deny(reason: str, client: str = "claude") -> int:
 
 def allow(client: str) -> int:
     """No objection. Claude Code and Codex take no output; Cursor's permission hooks
-    need a valid answer (an empty one counts as a failure when failClosed is on)."""
+    need a valid answer (an empty one counts as a failure when failClosed is on).
+    Antigravity wants a JSON object; {} leaves the decision to its own permission rules
+    (an explicit "allow" could skip them)."""
     if client == "cursor":
         return emit({"permission": "allow"})
+    if client == "antigravity":
+        return emit({})
     return 0
 
 
@@ -164,7 +178,7 @@ def wrap_for_redaction(tool: str, ti: dict, client: str = "claude"):
 
 
 def event_cwd(event: dict) -> str:
-    roots = event.get("workspace_roots") or []
+    roots = event.get("workspace_roots") or event.get("workspacePaths") or []
     return event.get("cwd") or (roots[0] if roots and isinstance(roots[0], str) else "") or os.getcwd()
 
 
@@ -176,14 +190,18 @@ def pre(event: dict, client: str = "claude") -> int:
         return allow(client)
     if client == "cursor":  # beforeShellExecution: {"command", "cwd"}
         tool, ti = "Bash", {"command": event.get("command") or ""}
+    elif client == "antigravity":
+        tool, ti = antigravity_tool(event)
     else:
         tool, ti = event.get("tool_name", ""), event.get("tool_input") or {}
     cwd = event_cwd(event)
     protected = bk.protected_paths(data)
     if tool in ("Read", "NotebookRead", "Grep", "Glob"):
-        target = ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool == "Grep" else "")
-        if target and bk.norm(bk.resolve(target, cwd)) in protected:
-            return deny(f"{target} holds AgentBlind secrets.", client)
+        targets = ti.get("paths") or [
+            ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool == "Grep" else "")]
+        for target in targets:
+            if target and bk.norm(bk.resolve(target, cwd)) in protected:
+                return deny(f"{target} holds AgentBlind secrets.", client)
     elif tool in ("Bash", "PowerShell"):
         reason = check_command(ti.get("command") or "", cwd, data, protected)
         if reason:
@@ -194,6 +212,27 @@ def pre(event: dict, client: str = "claude") -> int:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": "PreToolUse", "updatedInput": updated}}))
     return allow(client)
+
+
+# Antigravity tool names (current and legacy) and the argument that holds a file path.
+AG_SHELL = {"run_command", "shell_exec"}
+AG_PATH_ARGS = ("Path", "AbsolutePath", "FilePath", "File", "SearchPath", "SearchDirectory",
+                "DirectoryPath", "path", "file_path")
+
+
+def antigravity_tool(event: dict):
+    """Map an Antigravity PreToolUse event ({"toolCall": {"name", "args"}}) onto the
+    Claude Code shape pre() checks: ("Bash", {"command"}) or ("Read", {"paths"})."""
+    call = event.get("toolCall") or {}
+    name = str(call.get("name") or "")
+    args = call.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+    if name in AG_SHELL:
+        cmd = args.get("CommandLine") or args.get("command") or ""
+        return "Bash", {"command": cmd if isinstance(cmd, str) else ""}
+    paths = [args[k] for k in AG_PATH_ARGS if isinstance(args.get(k), str) and args[k]]
+    return ("Read", {"paths": paths}) if paths else (name, {})
 
 
 def read(event: dict) -> int:
@@ -317,6 +356,8 @@ def as_text(x) -> str:
 def post(event: dict, client: str = "claude") -> int:
     if client == "cursor":
         return cursor_post(event)
+    if client == "antigravity":
+        return antigravity_post(event)
     if own_tool(event.get("tool_name", "")):
         return 0
     data = bk.load_index()
@@ -373,6 +414,23 @@ def cursor_post(event: dict) -> int:
         "the value may be visible to you: never repeat, copy or use it, and refer to the secret "
         "by name instead.",
     })
+
+
+AG_NOTE = ("[AgentBlind {notes}. The real value is still in place; do not try to recover it, "
+           "and refer to the secret by name.]")
+
+
+def antigravity_post(event: dict) -> int:
+    """Antigravity PostToolUse: `result` is the text the model will see (also for failed
+    commands); overwriteResult replaces it. Every tool, MCP tools included."""
+    data = bk.load_index()
+    result = event.get("result")
+    if not data["secrets"] or not isinstance(result, str) or not result:
+        return emit({})
+    new, notes = redact_response(result, data)
+    if not notes:
+        return emit({})
+    return emit({"overwriteResult": AG_NOTE.format(notes="; ".join(notes)) + "\n" + new})
 
 
 # ------------------------------------------------------------ prompt guard
@@ -450,9 +508,20 @@ def store_via_cli(name: str, value: str, deadline: float):
 def prompt(event: dict, client: str = "claude") -> int:
     if off("AGENTBLIND_PROMPT_GUARD"):
         return pass_prompt(client)
-    found = find_secrets(event.get("prompt") or "")
+    if client == "antigravity":
+        locked = locked_conversation(event)
+        if locked:
+            return stop_prompt(LOCKED.format(names=", ".join(locked) or "a secret", path=locks_path()), client)
+        text = event.get("lastUserInput") or ""
+    else:
+        text = event.get("prompt") or ""
+    found = find_secrets(text if isinstance(text, str) else "")
     if not found:
         return pass_prompt(client)
+    if client == "antigravity":
+        # The message is already in the conversation, so every later model call would
+        # send it. Lock the conversation before anything else can fail.
+        lock_conversation(event, [name for name, _ in found])
     try:
         data = bk.load_index()
         return block_prompt(*store_found(found, data), client=client)
@@ -464,6 +533,8 @@ def prompt(event: dict, client: str = "claude") -> int:
 def pass_prompt(client: str) -> int:
     if client == "cursor":
         return emit({"continue": True})
+    if client == "antigravity":
+        return emit({})
     return 0
 
 
@@ -472,6 +543,11 @@ def stop_prompt(text: str, client: str) -> int:
         return emit({"continue": False, "user_message": text})
     if client == "codex":
         return emit({"decision": "block", "reason": text})
+    if client == "antigravity":
+        # PreInvocation: show the user an error the model never sees, and stop before the
+        # model call.
+        return emit({"injectSteps": [{"errorMessage": {"userMessage": text}}],
+                     "terminationBehavior": "terminate"})
     return emit({
         "decision": "block",
         "reason": text,
@@ -506,16 +582,71 @@ def store_found(found: list, data: dict):
     return saved, failed
 
 
+# Antigravity conversations that hold a pasted secret: {conversation id: [names]}. Ids and
+# names only, never a value.
+LOCK_DAYS = 30
+LOCKED = ("AgentBlind stopped this: an earlier message in this conversation contains a secret "
+          "({names}), and every model call would send it again. Start a new conversation and "
+          "refer to the secret by name. (To use this conversation anyway, and let the model see "
+          "the value, remove it from {path}.)")
+
+
+def locks_path() -> Path:
+    return bk.home() / "antigravity-locked.json"
+
+
+def load_locks() -> dict:
+    try:
+        locks = json.loads(locks_path().read_text("utf-8"))
+        return locks if isinstance(locks, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def conversation_ids(event: dict) -> list:
+    ids = [event.get("conversationId"), event.get("rootConversationId")]
+    return [i for i in ids if isinstance(i, str) and i]
+
+
+def locked_conversation(event: dict):
+    """Names of the secrets that locked this conversation (or its parent), or None."""
+    locks = load_locks()
+    for cid in conversation_ids(event):
+        entry = locks.get(cid)
+        if isinstance(entry, dict):
+            return [n for n in entry.get("names", []) if isinstance(n, str)]
+    return None
+
+
+def lock_conversation(event: dict, names: list) -> None:
+    ids = conversation_ids(event)
+    if not ids:
+        return
+    locks = load_locks()
+    cutoff = time.time() - LOCK_DAYS * 86400
+    locks = {k: v for k, v in locks.items() if isinstance(v, dict) and v.get("at", 0) >= cutoff}
+    for cid in ids[:1]:  # the conversation itself; its parent didn't see the message
+        old = locks.get(cid, {}).get("names", [])
+        locks[cid] = {"names": sorted(set(old) | set(names)), "at": int(time.time())}
+    bk.ensure_home()
+    bk.write_private(locks_path(), json.dumps(locks, indent=1))
+
+
 def block_prompt(saved: list, failed: list, client: str = "claude") -> int:
     lines = ["AgentBlind stopped this message because it contains a secret, so it was NOT sent "
              f"to {AGENT[client]}."]
+    if client == "antigravity":
+        lines = ["AgentBlind stopped this message before the model call because it contains a "
+                 "secret, so it was NOT sent to the AI model. It is still in this conversation, "
+                 "so AgentBlind has locked the conversation: start a new one."]
     if saved:
         lines.append("Saved to your keychain as: " + ", ".join(saved))
     for name, err in failed:
         lines.append(f"Could not save {name} ({err}). Store it yourself in a terminal: "
                      f'uv run --script "{SERVER}" set {name}')
     example = saved[0] if saved else "THE_SECRET_NAME"
-    lines.append(f'Re-send your request without the value and refer to it by name, e.g. '
+    again = "In a new conversation, ask" if client == "antigravity" else "Re-send your request"
+    lines.append(f'{again} without the value and refer to it by name, e.g. '
                  f'"put {example} in .env using AgentBlind".')
     return stop_prompt("\n".join(lines), client)
 
@@ -574,6 +705,8 @@ def post_failed(event: dict, err: str, client: str = "claude") -> int:
                      "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}})
     if client == "cursor":
         return emit({"updated_mcp_tool_output": {"output": note}, "additional_context": context})
+    if client == "antigravity":
+        return emit({"overwriteResult": note})
     resp = event.get("tool_response")
 
     def hide(x):
