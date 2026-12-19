@@ -36,6 +36,10 @@ import agentblind_common as bk  # noqa: E402
 SERVICE = "agentblind"
 SYSTEM = platform.system()  # Darwin | Windows | Linux
 SCRIPT = Path(__file__).resolve()
+# Plugin installs (Claude Code, Codex, Cursor, Antigravity, the .mcpb bundle) keep this file in
+# server/ next to lib/ and hooks/. The PyPI package installs it as a plain module instead.
+FROM_PYPI = not (SCRIPT.parent.parent / "lib" / "agentblind_common.py").is_file()
+SCREEN_GUARD = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
 DIALOG_TIMEOUT = 300
 MAX_OUTPUT = 20000
 
@@ -45,6 +49,8 @@ class AgentBlindError(Exception):
 
 
 def cli_hint(name: str) -> str:
+    if FROM_PYPI:
+        return f"agentblind set {name}" if shutil.which("agentblind") else f"uvx agentblind set {name}"
     return f'uv run --script "{SCRIPT}" set {name}'
 
 
@@ -771,7 +777,7 @@ def note_exposure(name: str) -> None:
     bk.record_use(data, name)
     bk.save_index(data)
     uv = bk.find_uv()
-    guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
+    guard = SCREEN_GUARD
     if uv and guard.exists() and bk.screen_guard_mode() != "off":
         try:
             subprocess.Popen([uv, "run", "--quiet", "--script", str(guard), "warmup"],
@@ -1009,7 +1015,10 @@ def main(argv=None) -> int:
                                    "always": "checks every screenshot",
                                    "off": "off"}[mode])
         elif a.cmd == "screen-test":
-            guard = SCRIPT.parent.parent / "hooks" / "screen_guard.py"
+            guard = SCREEN_GUARD
+            if not guard.is_file():
+                raise AgentBlindError("The screen guard comes with the plugin installs, not the "
+                                      "PyPI package. Install the plugin to use screen-test.")
             uv = bk.find_uv()
             if not uv:
                 raise AgentBlindError(bk.UV_MISSING)

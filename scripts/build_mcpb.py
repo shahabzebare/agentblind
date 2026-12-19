@@ -94,6 +94,39 @@ def stage(dest: Path, manifest: dict, uv: str) -> None:
     run([uv, "lock", "--quiet", "--directory", str(dest)])
 
 
+def server_tools(cmd: list, env: dict) -> list:
+    """Start an MCP server over stdio, send initialize and tools/list, and return the tool
+    names it lists. Fails if it exits early. Shared with scripts/build_pypi.py."""
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "agentblind-smoke", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env)
+    replies = {}
+    try:
+        for m in msgs:
+            proc.stdin.write(json.dumps(m) + "\n")
+            proc.stdin.flush()
+            if "id" not in m:
+                continue
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    fail("server exited early:\n" + proc.stderr.read()[-2000:])
+                reply = json.loads(line)
+                if reply.get("id") == m["id"]:
+                    replies[m["id"]] = reply
+                    break
+    finally:
+        proc.kill()
+        proc.wait()
+    return sorted(t["name"] for t in replies[2]["result"]["tools"])
+
+
 def smoke(bundle: Path, manifest: dict, uv: str) -> None:
     """Unpack the bundle, start the server the way the manifest says, and check that it
     answers initialize and lists exactly the manifest's tools. Uses a throwaway store."""
@@ -104,38 +137,11 @@ def smoke(bundle: Path, manifest: dict, uv: str) -> None:
         cfg = manifest["server"]["mcp_config"]
         args = [a.replace("${__dirname}", str(unpacked)) for a in cfg["args"]]
         env = dict(os.environ, AGENTBLIND_HOME=str(Path(tmp) / "home"), AGENTBLIND_STORE="file")
-        msgs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-                "protocolVersion": "2024-11-05", "capabilities": {},
-                "clientInfo": {"name": "build_mcpb-smoke", "version": "0"}}},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        ]
-        proc = subprocess.Popen([uv, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env)
-        replies = {}
-        try:
-            for m in msgs:
-                proc.stdin.write(json.dumps(m) + "\n")
-                proc.stdin.flush()
-                if "id" not in m:
-                    continue
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        fail("server exited early:\n" + proc.stderr.read()[-2000:])
-                    reply = json.loads(line)
-                    if reply.get("id") == m["id"]:
-                        replies[m["id"]] = reply
-                        break
-        finally:
-            proc.kill()
-            proc.wait()
-        got = sorted(t["name"] for t in replies[2]["result"]["tools"])
-        want = sorted(t["name"] for t in manifest["tools"])
-        if got != want:
-            fail(f"server tools {got} != manifest tools {want}")
-        print(f"smoke: server from the bundle answered and listed {len(got)} tools: {', '.join(got)}")
+        got = server_tools([uv, *args], env)
+    want = sorted(t["name"] for t in manifest["tools"])
+    if got != want:
+        fail(f"server tools {got} != manifest tools {want}")
+    print(f"smoke: server from the bundle answered and listed {len(got)} tools: {', '.join(got)}")
 
 
 def main() -> int:
