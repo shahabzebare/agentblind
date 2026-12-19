@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml/badge.svg"></a>
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-8B7CFF">
-  <img alt="Claude Code, Codex, Cursor, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20Claude%20Desktop-3EE6D1">
+  <img alt="Claude Code, Codex, Cursor, Antigravity, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20Antigravity%20%C2%B7%20Claude%20Desktop-3EE6D1">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
 </p>
 
@@ -26,7 +26,7 @@
 
 ---
 
-Coding agents such as Claude Code, Codex and Cursor often stop at *"paste your API key
+Coding agents such as Claude Code, Codex, Cursor and Antigravity often stop at *"paste your API key
 here"*, or refuse to type a key during computer use, because anything you paste into the
 chat goes into the model's context and transcript.
 
@@ -66,13 +66,14 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 | **Claude Code** (CLI, or the Code tab of the desktop app) | `/plugin marketplace add shahabzebare/agentblind`, then `/plugin install agentblind@agentblind` |
 | **Codex CLI** | `codex plugin marketplace add shahabzebare/agentblind`, then `codex plugin add agentblind@agentblind`, then trust the hooks in `/hooks` |
 | **Cursor** | `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
+| **Antigravity** (app, IDE and CLI) | `agy plugin install https://github.com/shahabzebare/agentblind`, or without the CLI: `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- antigravity` |
 | **Claude Desktop chat** | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
 | **Other MCP agents** | register the MCP server by hand ([below](#other-agents-windsurf-)) |
 
 > [!NOTE]
 > **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs
 > the server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-> automatically. The installer (`install.sh`, for Cursor and Codex) offers to install it
+> automatically. The installer (`install.sh`, for Cursor, Codex and Antigravity) offers to install it
 > for you. The Claude Desktop extension doesn't need it. On Windows, the Claude Code hooks
 > run in Git Bash, so install [Git for Windows](https://git-scm.com/downloads/win).
 
@@ -82,7 +83,7 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 <br>
 
 uv runs the server and installs its three Python dependencies automatically. If you don't
-have it, the installer (`install.sh`, for Cursor and Codex) offers to install it for you
+have it, the installer (`install.sh`, for Cursor, Codex and Antigravity) offers to install it for you
 with Astral's official installer. The Claude Desktop extension doesn't need it: it uses
 Claude Desktop's own uv. The hooks need only Python 3.8+ or uv.
 
@@ -94,7 +95,8 @@ Claude Code hooks run in Git Bash, so install [Git for Windows](https://git-scm.
 If neither Python 3 nor uv can be found, the hooks don't lock you out. Every message gets
 a warning that AgentBlind isn't protecting the session, and a message that looks like it
 holds a key is still blocked. If a guard is installed but fails or times out, it blocks
-in Claude Code and Cursor (see the [security model](#security-model-read-this)).
+in Claude Code and Cursor (see the [security model](#security-model-read-this)). In
+Antigravity, the warning shows once per turn.
 
 </details>
 
@@ -178,6 +180,49 @@ for now add only the MCP server by hand: clone this repo and put
 
 </details>
 
+### Antigravity
+
+AgentBlind is a native Antigravity plugin: the MCP server, the guards and the skill. In a
+terminal, with the Antigravity CLI (`agy`):
+
+```bash
+agy plugin install https://github.com/shahabzebare/agentblind
+```
+
+No CLI? This line does the same (macOS or Linux; it installs uv first if you need it, and
+asks):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- antigravity
+```
+
+Both put the plugin in `~/.gemini/config/plugins/agentblind`, which the Antigravity app,
+the IDE and the CLI all load. Restart Antigravity (or start a new `agy` session), then
+check it with `agy plugin list` or under **Customizations > Installed** in the app.
+
+> [!IMPORTANT]
+> **Antigravity has no hook that runs when you send a message.** AgentBlind checks your
+> latest message before every model call instead. If it holds a key, the key is stored and
+> the call is stopped, so the model never sees it. But the message stays in that
+> conversation, and every later model call would send it, so AgentBlind **locks the
+> conversation**: start a new one and refer to the key by name.
+
+<details>
+<summary>Updating, removing, and Windows</summary>
+
+<br>
+
+Run the same install line again to update. To remove it: `agy plugin uninstall agentblind`,
+or `... | sh -s -- antigravity --uninstall`. Your stored secrets stay. The plugin starts the
+server and the guards with `sh`, so it works on macOS and Linux; on Windows, where
+Antigravity runs hooks through `cmd`, it isn't supported yet.
+
+If you added AgentBlind to `~/.gemini/config/mcp_config.json` by hand before, remove that
+`agentblind` entry so it doesn't run twice. The plugin's server shows up in Antigravity as
+`agentblind_agentblind`.
+
+</details>
+
 ### Claude Desktop chat
 
 Download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb)
@@ -232,7 +277,7 @@ Just ask for the task. The agent handles the rest:
 - 💬 `/agentblind:add DB_PASSWORD production MySQL` stores a secret from the chat box, through
   the dialog.
 - 💬 `/agentblind:list` (or `/agentblind:list stripe` to filter) shows what is stored. In
-  Codex, Cursor or Claude Desktop, ask *"list my AgentBlind secrets"*: the agent calls
+  Codex, Cursor, Antigravity or Claude Desktop, ask *"list my AgentBlind secrets"*: the agent calls
   `list_secrets`. Either way you get names only, never values:
 
   ```
@@ -270,21 +315,21 @@ Just ask for the task. The agent handles the rest:
 | 🖼️ **Screen guard** (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
 | 📘 **Skill + `/agentblind:add` and `/agentblind:list` commands** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
 
-The hooks run in Claude Code, Codex and Cursor, but each agent lets a hook do different
-things, so the protection differs:
+The hooks run in Claude Code, Codex, Cursor and Antigravity, but each agent lets a hook do
+different things, so the protection differs:
 
 ### What each agent gets
 
-| Protection | Claude Code | Codex | Cursor | Claude Desktop chat |
-| --- | :---: | :---: | :---: | :---: |
-| The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | ✅ | ✅ | ✅ | ✅ |
-| Skill (how to work with secrets) | ✅ | ✅ | ➖ server's built-in instructions only | ➖ same |
-| A key pasted into the chat is blocked and stored | ✅ | ✅ | ✅ | ❌ |
-| Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | ✅ | ✅ | ✅ | ❌ |
-| File reads of protected files are blocked | ✅ `Read`, `Grep` | ⚠️ via the shell only (Codex reads files with shell commands) | ✅ and also any file whose content holds a stored secret | ❌ |
-| A stored secret in a tool's output is hidden | ✅ every tool, including failed commands | ✅ shell commands and MCP tools | ⚠️ **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | ❌ |
-| Screen guard for computer use | ✅ | ❌ | ❌ | ❌ |
-| A guard that crashes or times out blocks the action | ✅ | ❌ Codex lets the action through | ✅ `failClosed` | n/a |
+| Protection | Claude Code | Codex | Cursor | Antigravity | Claude Desktop chat |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Skill (how to work with secrets) | ✅ | ✅ | ➖ server's built-in instructions only | ✅ | ➖ same |
+| A key pasted into the chat is blocked and stored | ✅ | ✅ | ✅ | ⚠️ stopped before the model call and stored, but the message stays in the conversation, so that conversation is locked | ❌ |
+| Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | ✅ | ✅ | ✅ | ✅ | ❌ |
+| File reads of protected files are blocked | ✅ `Read`, `Grep` | ⚠️ via the shell only (Codex reads files with shell commands) | ✅ and also any file whose content holds a stored secret | ✅ `read_file`, `grep_search` | ❌ |
+| A stored secret in a tool's output is hidden | ✅ every tool, including failed commands | ✅ shell commands and MCP tools | ⚠️ **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | ✅ every tool, including failed commands | ❌ |
+| Screen guard for computer use | ✅ | ❌ | ❌ | ❌ | ❌ |
+| A guard that crashes or times out blocks the action | ✅ | ❌ Codex lets the action through | ✅ `failClosed` | ❌ Antigravity lets the action through | n/a |
 
 In Codex, the guards run only after you trust them in `/hooks`.
 
@@ -328,6 +373,7 @@ Then do a live check in Claude Code with computer use:
 
 ```bash
 alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
+                                                            # Antigravity: ~/.gemini/config/plugins/agentblind/server/run-server
 
 agentblind set OPENAI_API_KEY -d "chatbot"   # hidden prompt, value never echoed
 agentblind list                              # names, dates, files that use each one (never values)
@@ -359,7 +405,7 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   is blocked rather than let through. If output redaction itself fails, the output is hidden.
 
 <details>
-<summary><b>The full list</b>: screen guard limits, clipboard history, storage, failing commands, files Claude touched, Claude Desktop, Codex, Cursor, relative paths, short values</summary>
+<summary><b>The full list</b>: screen guard limits, clipboard history, storage, failing commands, files Claude touched, Claude Desktop, Codex, Cursor, Antigravity, relative paths, short values</summary>
 
 <br>
 
@@ -399,7 +445,20 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   `printenv`, ...), and the hook tells the model not to repeat a value it saw. Whether
   Cursor's hook answer "allow" skips Cursor's own approval of a command is not documented;
   AgentBlind answers "allow" only when it has no objection.
-- **Relative paths.** Codex starts a plugin's server in the plugin's folder, and other
+- **Antigravity.** There is no hook when you send a message, so the prompt guard runs
+  before each model call (`PreInvocation`) and checks your latest message. A message with
+  a key is stored and the call is stopped before the model sees it, but the message stays
+  in the conversation (and its local transcript), so AgentBlind locks that conversation:
+  every later model call in it is stopped too. The lock list,
+  `~/.agentblind/antigravity-locked.json`, holds conversation ids and secret names only;
+  remove an entry to unlock that conversation (the model would then see the key).
+  Antigravity lets an action through when a plugin hook crashes, times out or prints
+  something it can't parse, so the guards there don't fail closed. Output redaction
+  covers every tool, failed commands included. Content Antigravity adds to the chat on
+  its own rather than through a tool (an open editor tab or an @-mentioned file) doesn't
+  pass through a hook, so don't point it at files that hold secrets. Tested against the
+  Antigravity CLI 1.5.30's plugin loader and hook contract; not yet tried live with a model.
+- **Relative paths.** Codex and Antigravity start a plugin's server in the plugin's folder, and other
   agents may start it in your home folder, so the server can't always tell which project
   you mean. Then it refuses relative paths (and a `run_with_secrets` without `cwd`) and
   asks for a full path, rather than write a `.env` somewhere else.
@@ -447,7 +506,7 @@ agentblind screen-test shot.png              # test the screen guard on a screen
 | --- | --- |
 | `AGENTBLIND_HOME` | Where the index (and the fallback vault) live. Default `~/.agentblind` |
 | `AGENTBLIND_STORE=file` | Force the file vault instead of the OS keychain |
-| `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher |
+| `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher (in Antigravity, also the conversation lock) |
 | `AGENTBLIND_PRE_GUARD=off` | Disable the read guard (blocking `cat .env`, `printenv`, ...) |
 | `AGENTBLIND_PYTHON` | The Python the hooks run with, if the usual search picks the wrong one (`none` makes them use uv) |
 | `AGENTBLIND_SAFE_EXIT=off` | Don't wrap Bash commands with the exit trap (failed commands' output is then not redacted) |
@@ -468,15 +527,18 @@ agentblind screen-test shot.png              # test the screen guard on a screen
 .claude-plugin/plugin.json       Claude Code plugin manifest (declares the MCP server)
 .claude-plugin/marketplace.json  lets the repo be added as a marketplace (Codex reads it too)
 .codex-plugin/plugin.json        Codex plugin manifest: codex/mcp.json, codex/hooks.json, skills/
-install.sh                       one-line installer for Cursor and Codex (installs uv if needed)
-scripts/install.py               what install.sh runs: Cursor config files, Codex plugin commands
+.antigravity-plugin/plugin.json  Antigravity plugin manifest; Antigravity reads mcp_config.json,
+hooks.json, mcp_config.json      hooks.json and skills/ from the repo root
+install.sh                       one-line installer for Cursor, Codex and Antigravity (installs uv if needed)
+scripts/install.py               what install.sh runs: Cursor config files, Codex plugin commands,
+                                 the Antigravity plugin folder
 server/agentblind.py               MCP server + CLI (single uv script)
 server/run-server, run-server.cmd  find uv and start the server (POSIX / Windows)
 desktop/manifest.json            Claude Desktop extension manifest (.mcpb)
 scripts/build_mcpb.py            builds dist/agentblind.mcpb (stdlib; needs uv and npx)
 lib/find-uv.sh                   where the POSIX launchers look for uv
 hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction (guard.py also
-                                 has codex-* and cursor-* modes)
+                                 has codex-*, cursor-* and antigravity-* modes)
 hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)

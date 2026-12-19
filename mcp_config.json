@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agentblind": {
+      "command": "sh",
+      "args": ["${PLUGIN_ROOT}/server/run-server", "serve"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

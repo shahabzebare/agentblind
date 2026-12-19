@@ -1,0 +1,35 @@
+{
+  "agentblind": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-guard.sh antigravity-prompt",
+        "timeout": 90
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|shell_exec|read_file|view_file|view_code_item|read_notebook|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run-guard.sh antigravity-pre",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run-guard.sh antigravity-post",
+            "timeout": 90
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,10 +3,11 @@
 # requires-python = ">=3.8"
 # dependencies = []
 # ///
-"""Install AgentBlind for Cursor and/or Codex. Standard library only.
+"""Install AgentBlind for Cursor, Codex and/or Antigravity. Standard library only.
 
     install.sh cursor            # or: uv run --script scripts/install.py cursor
     install.sh codex
+    install.sh antigravity
     install.sh cursor codex --uninstall
 
 Cursor: copies AgentBlind to ~/.agentblind/app and adds it to ~/.cursor/mcp.json
@@ -15,6 +16,10 @@ are kept, and each file is backed up to FILE.agentblind.bak before the first cha
 
 Codex: runs `codex plugin marketplace add shahabzebare/agentblind` and
 `codex plugin add agentblind@agentblind`, the same two commands you could type yourself.
+
+Antigravity: copies AgentBlind, as an Antigravity plugin, to ~/.gemini/config/plugins/agentblind,
+the global plugin folder that the Antigravity app, IDE and CLI (agy) all load. This is what
+`agy plugin install` does too, without needing the agy command.
 
 Prints names and paths only, never a secret value. Never touches ~/.agentblind's index
 or vault.
@@ -43,6 +48,8 @@ RUNTIME = [
     "lib/agentblind_common.py", "lib/find-uv.sh",
     "hooks/guard.py", "hooks/run-guard.sh", "hooks/screen_guard.py",
     "skills/agentblind/SKILL.md", ".claude-plugin/plugin.json", "LICENSE",
+    # Antigravity loads these from the plugin root.
+    ".antigravity-plugin/plugin.json", "hooks.json", "mcp_config.json", "docs/assets/logo-512.png",
 ]
 EXECUTABLE = {"server/run-server", "hooks/run-guard.sh"}
 
@@ -260,6 +267,52 @@ def codex_uninstall() -> None:
     say("  Removed the agentblind plugin from Codex.")
 
 
+# ------------------------------------------------------------ Antigravity
+def antigravity_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins" / "agentblind"
+
+
+def is_our_plugin(path: Path) -> bool:
+    """AgentBlind's plugin, including one `agy plugin install` converted from the Claude
+    Code plugin (which has its manifest at the root)."""
+    for manifest in (path / ".antigravity-plugin" / "plugin.json", path / "plugin.json"):
+        try:
+            data = json.loads(manifest.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("name") == "agentblind":
+            return True
+    return False
+
+
+def antigravity_install() -> Path:
+    dst = antigravity_dir()
+    if dst.exists() and not is_our_plugin(dst):
+        raise InstallError(f"{dst} exists but isn't AgentBlind's plugin, so it was left alone. "
+                           "Move it away, then run this again.")
+    install_runtime(dst)
+    say(f"  Installed the agentblind plugin to {dst}")
+    config = dst.parent.parent
+    for name in ("mcp_config.json", "hooks.json"):
+        path = config / name
+        if path.exists() and re.search(r'"agentblind"\s*:', path.read_text("utf-8", "replace")):
+            say(f"  ! {path} also has an \"agentblind\" entry from an older setup. Remove it, so "
+                "Antigravity doesn't run AgentBlind twice.")
+    say("  Restart Antigravity (or start a new agy session) to load it. Check it in the CLI with")
+    say("  `agy plugin list`, or under Customizations > Installed in the app.")
+    return dst
+
+
+def antigravity_uninstall() -> None:
+    dst = antigravity_dir()
+    if not dst.exists():
+        return
+    if not is_our_plugin(dst):
+        raise InstallError(f"{dst} isn't AgentBlind's plugin, so it was left alone.")
+    shutil.rmtree(dst)
+    say(f"  Removed the agentblind plugin from {dst}")
+
+
 # ------------------------------------------------------------ main
 SUMMARY = {
     "cursor": ("Cursor gets: the MCP server; a key pasted into the chat is blocked and stored; "
@@ -271,12 +324,22 @@ SUMMARY = {
               "commands that would print a secret are blocked; stored secrets are hidden in "
               "command and MCP output. Not covered: the guards fail open if they crash, and there "
               "is no screen guard."),
+    "antigravity": ("Antigravity gets: the MCP server; a key pasted into the chat is stored and "
+                    "the model call is stopped before the model sees it (the message stays in "
+                    "that conversation, so AgentBlind locks it: start a new one); commands and "
+                    "file reads that would show a secret are blocked; stored secrets are hidden "
+                    "in every tool's output, shell commands included. Not covered: the guards "
+                    "fail open if they crash or time out, files open in the editor that "
+                    "Antigravity adds to the chat by itself are not checked, and there is no "
+                    "screen guard."),
 }
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="install.sh", description="Install AgentBlind for Cursor and/or Codex.")
-    ap.add_argument("clients", nargs="+", choices=["cursor", "codex"], help="where to install it")
+    ap = argparse.ArgumentParser(prog="install.sh",
+                                 description="Install AgentBlind for Cursor, Codex and/or Antigravity.")
+    ap.add_argument("clients", nargs="+", choices=["cursor", "codex", "antigravity"],
+                    help="where to install it")
     ap.add_argument("--uninstall", action="store_true", help="remove AgentBlind from these clients")
     ap.add_argument("--no-warm", action="store_true", help="don't prepare the server's packages now")
     ap.add_argument("--codex-source", default=REPO, help=argparse.SUPPRESS)  # tests, forks
@@ -287,21 +350,28 @@ def main(argv=None) -> int:
         if a.uninstall:
             for c in clients:
                 say(f"{c.capitalize()}:")
-                cursor_uninstall() if c == "cursor" else codex_uninstall()
+                {"cursor": cursor_uninstall, "codex": codex_uninstall,
+                 "antigravity": antigravity_uninstall}[c]()
             say(f"Your stored secrets are untouched. To remove AgentBlind's files too, delete {app_dir()}.")
             return 0
-        app = app_dir()
         say(f"AgentBlind {version()}")
-        install_runtime(app)
-        say(f"  Installed to {app}")
-        if not a.no_warm:
-            warm_up(app)
+        # Cursor runs AgentBlind from ~/.agentblind/app; Antigravity from its plugin folder.
+        app = None
+        if "cursor" in clients or "antigravity" not in clients:
+            app = app_dir()
+            install_runtime(app)
+            say(f"  Installed to {app}")
         for c in clients:
             say(f"{c.capitalize()}:")
             if c == "cursor":
                 cursor_install(app)
-            else:
+            elif c == "codex":
                 codex_install(a.codex_source)
+            else:
+                plugin = antigravity_install()
+                app = app or plugin
+        if not a.no_warm:
+            warm_up(app)
         say()
         for c in clients:
             say(SUMMARY[c])

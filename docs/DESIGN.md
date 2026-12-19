@@ -1,10 +1,10 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-09, v0.6.0. Author: Shahab Zebari.
+Status as of 2026-12-14, v0.7.0. Author: Shahab Zebari.
 
 ## Problem
 
-Coding agents (Claude Code, Codex, Cursor) and computer-use agents stall at "paste your API
+Coding agents (Claude Code, Codex, Cursor, Antigravity) and computer-use agents stall at "paste your API
 key here", or refuse to type a key, because anything pasted into the chat lands in the
 model's context and transcript. AgentBlind lets the agent finish the configuration while
 only ever handling a secret's **name**.
@@ -33,13 +33,14 @@ only ever handling a secret's **name**.
 | `desktop/manifest.json` | Claude Desktop extension manifest (MCPB `manifest_version` 0.4, server type `uv`, platforms darwin and win32). Its version must equal `plugin.json`'s (a test checks), and its `tools` list must match the server's (a test checks) | — |
 | `scripts/build_mcpb.py` | Builds `dist/agentblind.mcpb`: stages the manifest, `server/agentblind.py`, `lib/agentblind_common.py` and `LICENSE`, writes `pyproject.toml` from the script's inline metadata, pins `uv.lock`, then runs the pinned `@anthropic-ai/mcpb` CLI to validate and pack. `--smoke` starts the packed server and checks `tools/list` | stdlib; needs uv and npx |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
-| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt` | stdlib only (fast: ~60 ms) |
+| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt` | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
 | `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
 | `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
-| `install.sh` | One-line installer (`curl ... \| sh -s -- cursor\|codex`): finds uv or offers Astral's installer (`--yes` to skip the question), downloads the repo tarball (`AGENTBLIND_REF`, default `main`) unless run from a checkout, then runs `scripts/install.py` with uv | POSIX `sh`, curl or wget |
-| `scripts/install.py` | Cursor: copies the runtime to `~/.agentblind/app` (one-step swap), warms uv's cache, merges `~/.cursor/mcp.json` and `~/.cursor/hooks.json` (keeps other entries, backs each file up once to `FILE.agentblind.bak`, refuses invalid JSON, replaces its own entries on a re-run). Codex: runs `codex plugin marketplace add` and `codex plugin add`. `--uninstall` removes only AgentBlind's entries | stdlib only |
+| `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json` | Antigravity plugin. `.antigravity-plugin/` wins over a root `plugin.json`; without either, `agy plugin install` converts the Claude Code plugin, which drops the server (declared inline in `plugin.json`) and the prompt guard, and keeps Claude-format hooks that can't read Antigravity's events. Antigravity reads `mcp_config.json`, `hooks.json` and `skills/` only from the plugin root (it ignores `hooks/hooks.json` and `commands/`). The MCP entry runs `sh ${PLUGIN_ROOT}/server/run-server serve` with `cwd: ${PLUGIN_ROOT}` (the variable is expanded in `args`, `cwd` and `env`, not in `command`). Hooks run via `sh -c` in the plugin folder, so they call `sh ./hooks/run-guard.sh antigravity-*` | — |
+| `install.sh` | One-line installer (`curl ... \| sh -s -- cursor\|codex\|antigravity`): finds uv or offers Astral's installer (`--yes` to skip the question), downloads the repo tarball (`AGENTBLIND_REF`, default `main`) unless run from a checkout, then runs `scripts/install.py` with uv | POSIX `sh`, curl or wget |
+| `scripts/install.py` | Cursor: copies the runtime to `~/.agentblind/app` (one-step swap), warms uv's cache, merges `~/.cursor/mcp.json` and `~/.cursor/hooks.json` (keeps other entries, backs each file up once to `FILE.agentblind.bak`, refuses invalid JSON, replaces its own entries on a re-run). Codex: runs `codex plugin marketplace add` and `codex plugin add`. Antigravity: copies the runtime plus the Antigravity files straight to `~/.gemini/config/plugins/agentblind` (what `agy plugin install` does; the app, IDE and CLI load that folder), refusing a folder there that isn't AgentBlind's. `--uninstall` removes only AgentBlind's entries | stdlib only |
 | `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; tests that need uv skip without it |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
@@ -103,6 +104,26 @@ non-secret lines so the agent never edits the file), `inject_template`
   (beforeSubmitPrompt) answers `continue`. Permission hooks always answer, because
   `failClosed` treats an empty answer as a failure; `run-guard.sh` answers "allow" when it
   finds no interpreter, as it lets Claude Code's hooks through.
+- **Antigravity** (`antigravity-*`, root `hooks.json`): the hook contract is strict
+  camelCase protojson, so every answer carries only documented keys. `antigravity-pre`
+  (PreToolUse on `run_command`, `shell_exec`, `read_file`, `view_file`, `view_code_item`,
+  `read_notebook`, `grep_search`) maps `toolCall.args.CommandLine` onto the Bash checks and
+  any `Path`/`AbsolutePath`/`SearchPath`-style argument onto the Read check, and answers
+  `{"decision": "deny", "reason"}` or `{}` (not `"allow"`, which could skip Antigravity's
+  own approval rules). `antigravity-post` (PostToolUse, all tools) redacts `result`, the
+  text the model will see, and answers `overwriteResult` with a note plus the redacted
+  text; PostToolUse also runs for failed commands, so no exit trap. `antigravity-prompt`
+  runs on `PreInvocation`, because Antigravity has no prompt-submit event: it checks
+  `lastUserInput` before every model call, and on a key stores it and answers
+  `injectSteps: [{errorMessage: {userMessage}}]` with `terminationBehavior: "terminate"`
+  (the user sees the error; the model call doesn't happen). The message is already in the
+  trajectory, so the conversation id is written to `~/.agentblind/antigravity-locked.json`
+  (ids and names only, kept 30 days) and every later call in that conversation (or a
+  subagent whose `rootConversationId` is locked) is stopped the same way. User and plugin
+  hooks fail open in Antigravity (crash, timeout, bad JSON), so the fail-closed answers
+  only help when guard.py itself catches the error. Without any interpreter,
+  `run-guard.sh` answers `{}`, still stops an obvious key, and warns once per turn
+  (protojson omits `invocationNum` when it is 0).
 - **AgentBlind's own tools** (`view_masked`, `run_with_secrets`) load every stored value and
   replace each form of it down to 4 characters, so short values are hidden there too.
 - **screen guard:** RapidOCR reads each image. Wide or low-confidence lines are re-read in
@@ -187,6 +208,21 @@ non-secret lines so the agent never edits the file), `inject_template`
     PowerShell on Windows, so the installer adds no hooks there.
   - uv: the installer offers Astral's official installer when uv is missing rather than
     installing it silently, and needs `--yes` when it can't ask.
+- **Antigravity (v0.7.0).** Checked against the Antigravity CLI (`agy`) 1.5.30, whose
+  binary embeds its hooks reference; the docs site agrees except that the embedded copy
+  still says PostToolUse gets no `result`, while the 1.5.30 hook arguments include it.
+  - A native plugin instead of letting `agy plugin install` convert the Claude Code
+    plugin: the conversion dropped the MCP server and the prompt guard, and its hooks ran
+    Claude-mode guards on Antigravity events, which would have checked nothing.
+  - No prompt-submit hook exists (events: SessionStart, PreToolUse, PostToolUse,
+    PreInvocation, PostInvocation, Stop). PreInvocation with `terminate` keeps the key
+    from the model, but can't remove the message, hence the per-conversation lock. The
+    alternative, letting the conversation continue, would send the key on the next call.
+  - The installer copies to the global plugin folder instead of running `agy`, so app and
+    IDE users without the CLI can install too. `agy plugin list` shows a plugin copied
+    there as enabled, the same as one `agy plugin install` put there.
+  - Windows: Antigravity runs hooks with `cmd /c` and the server entry uses `sh`, so
+    Windows isn't supported yet (same as Codex).
 - **Relative paths (v0.5.0):** Claude Code sets `CLAUDE_PROJECT_DIR`; Codex starts plugin
   servers in the plugin folder, and other clients may use the home folder or `/`. When the
   server's working folder is one of those, it refuses relative paths and a
@@ -209,6 +245,21 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.7.0: 71 tests, adding the Antigravity modes (deny on shell and file tools, `{}` when
+allowed, `overwriteResult` redaction for shell, file and MCP results, failures answering
+in Antigravity's format, the prompt guard stopping the call, storing the key and locking
+only that conversation, the lock file holding no value), `run-guard.sh` answers without an
+interpreter, the plugin files, and the installer (installs to the plugin folder, the
+installed hook command runs from there, uninstalls, leaves another plugin alone). By hand
+with the Antigravity CLI 1.5.30 in a temporary home: `agy plugin validate` passes (two
+warnings: `commands/` and `hooks/hooks.json` aren't loaded, both meant for Claude Code),
+the plugin installs from a local folder and from the GitHub branch, `agy plugin list`
+shows 1 skill, 1 MCP server and 1 hook for both that and the `install.sh antigravity`
+copy, and the agent's log shows the plugin's `hooks.json` loading. The server started
+from the installed plugin folder listed all 9 tools and refused a relative `.env`. Not
+run with a model: `agy` needs a Google sign-in, so the hooks have not yet fired inside a
+real Antigravity session.
 
 v0.6.0: 63 tests, adding `list_secrets` (no value in text or JSON output, files and
 variables found by fingerprint, short values from the record, missing files, filter,
@@ -277,6 +328,12 @@ Cursor's own command approval, whether `updated_mcp_tool_output` takes the shape
 sends, and the MCP server's working folder. Codex's `/hooks` trust screen and the Codex
 app. `install.sh` downloading from GitHub on macOS. Codex and Cursor on Windows.
 
+A live Antigravity session (app, IDE and CLI): the hooks firing with a real model, how
+the `errorMessage` looks when the prompt guard stops a call, that `{}` from PreToolUse
+leaves Antigravity's approval prompts as they were, what `result` holds for `read_file`
+and for a command that went to the background (`command_status`), and whether a plugin's
+hooks need a trust step.
+
 Installing `agentblind.mcpb` in Claude Desktop on macOS and Windows: the first start (Desktop's
 uv fetching Python and dependencies), the dialog, keychain prompt and `paste_secret` from
 Desktop, and that a secret stored in Desktop is usable from Claude Code and back.
@@ -297,7 +354,9 @@ blocked prompts may remain in local transcript/history files, and telemetry reco
 original tool output. In Claude Desktop chat there are no hooks at all: a pasted key
 reaches the model, and other extensions' output is not redacted. In Cursor, shell output
 isn't redacted (Cursor can replace only MCP output). In Codex, the guards fail open and run
-only after the user trusts them. OCR can miss text it can't detect. Clipboard-history apps may record
+only after the user trusts them. In Antigravity, the guards fail open, a pasted key stays
+in the conversation (which is then locked), and content Antigravity attaches to the chat
+without a tool call (an open editor tab, an @-mentioned file) isn't checked. OCR can miss text it can't detect. Clipboard-history apps may record
 copies. The file fallback store is plaintext.
 
 ## Roadmap
@@ -313,4 +372,5 @@ copies. The file fallback store is plaintext.
    Cursor" link for the server), Cursor marketplace plugin (`.cursor-plugin/`) and the
    Codex plugin directory.
 6. Windows live test and polish.
-7. Live test in Cursor and in Codex with a real model; Windows support for both.
+7. Live test in Cursor, Codex and Antigravity with a real model; Windows support for all
+   three. Antigravity: list the plugin in the Antigravity marketplace (partner intake form).

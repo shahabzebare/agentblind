@@ -3,8 +3,9 @@
 #
 #   sh run-guard.sh MODE      (hook event JSON on stdin)
 #
-# MODE is pre|post|prompt (Claude Code), codex-pre|codex-post|codex-prompt (Codex) or
-# cursor-shell|cursor-read|cursor-post|cursor-prompt (Cursor).
+# MODE is pre|post|prompt (Claude Code), codex-pre|codex-post|codex-prompt (Codex),
+# cursor-shell|cursor-read|cursor-post|cursor-prompt (Cursor) or
+# antigravity-pre|antigravity-post|antigravity-prompt (Antigravity).
 #
 # Claude Code started from the Dock or Start menu often has a short PATH without
 # ~/.local/bin, where uv installs. So look for Python 3 and uv in the usual places
@@ -80,11 +81,13 @@ fi
 # 3. Nothing to run the guard with.
 INSTALL='Install uv (https://docs.astral.sh/uv/getting-started/installation/) or Python 3, then restart.'
 STOPPED="AgentBlind stopped this message because it looks like it contains a key, so it was NOT sent. AgentBlind can't store it: no Python 3 or uv was found. $INSTALL"
+STOPPED_AG="AgentBlind stopped this message because it looks like it contains a key, so it was NOT sent to the AI model. It is still in this conversation, so start a new one. AgentBlind can't store it: no Python 3 or uv was found. $INSTALL"
 UNPROTECTED="AgentBlind is not protecting this session: no Python 3 or uv was found. $INSTALL"
 case "$mode" in
-    prompt|codex-prompt|cursor-prompt)
+    prompt|codex-prompt|cursor-prompt|antigravity-prompt)
         # Still stop the most obvious keys, using only grep.
-        if grep -Eq -e 'sk-ant-[A-Za-z0-9_-]{20,}' \
+        input=$(cat)
+        if printf '%s\n' "$input" | grep -Eq -e 'sk-ant-[A-Za-z0-9_-]{20,}' \
                     -e 'sk-(proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}' \
                     -e 'gh[pousr]_[A-Za-z0-9]{36,}' -e 'github_pat_[A-Za-z0-9_]{50,}' \
                     -e '(sk|rk)_(live|test)_[A-Za-z0-9]{16,}' -e 'xox[abposr]-[A-Za-z0-9-]{10,}' \
@@ -95,10 +98,19 @@ case "$mode" in
                 prompt) printf '%s\n' "{\"decision\": \"block\", \"reason\": \"$STOPPED\", \"hookSpecificOutput\": {\"hookEventName\": \"UserPromptSubmit\", \"suppressOriginalPrompt\": true}}" ;;
                 codex-prompt) printf '%s\n' "{\"decision\": \"block\", \"reason\": \"$STOPPED\"}" ;;
                 cursor-prompt) printf '%s\n' "{\"continue\": false, \"user_message\": \"$STOPPED\"}" ;;
+                antigravity-prompt) printf '%s\n' "{\"injectSteps\": [{\"errorMessage\": {\"userMessage\": \"$STOPPED_AG\"}}], \"terminationBehavior\": \"terminate\"}" ;;
             esac
         else
             case "$mode" in
                 cursor-prompt) printf '%s\n' "{\"continue\": true}" ;;
+                antigravity-prompt)
+                    # This runs before every model call: warn once per turn (protojson
+                    # leaves invocationNum out when it is 0).
+                    if printf '%s' "$input" | grep -Eq '"invocationNum" *: *[1-9]'; then
+                        printf '%s\n' '{}'
+                    else
+                        printf '%s\n' "{\"injectSteps\": [{\"errorMessage\": {\"userMessage\": \"$UNPROTECTED\"}}]}"
+                    fi ;;
                 *) printf '%s\n' "{\"systemMessage\": \"$UNPROTECTED\"}" ;;
             esac
         fi
@@ -108,7 +120,7 @@ case "$mode" in
         cat >/dev/null
         printf '%s\n' '{"permission": "allow"}'
         exit 0 ;;
-    cursor-post)
+    cursor-post|antigravity-pre|antigravity-post)
         cat >/dev/null
         printf '%s\n' '{}'
         exit 0 ;;

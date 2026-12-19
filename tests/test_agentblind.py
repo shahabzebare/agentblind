@@ -614,6 +614,103 @@ class TestCursorHooks(Base):
         self.assertEqual(out["permission"], "deny")
 
 
+def ag_tool(name: str, **args) -> dict:
+    return {"toolCall": {"id": "t1", "name": name, "args": args}, "conversationId": "conv-1",
+            "workspacePaths": ["/nowhere"], "hookEventName": "PreToolUse"}
+
+
+class TestAntigravityHooks(Base):
+    """antigravity-* modes: Antigravity's hooks.json contract (strict camelCase JSON on stdout)."""
+
+    def test_pre_shell_and_files(self):
+        code, out, _ = hook("antigravity-pre", ag_tool("run_command", CommandLine="printenv LONG_KEY"))
+        self.assertEqual(set(out), {"decision", "reason"})
+        self.assertEqual(out["decision"], "deny")
+        code, out, _ = hook("antigravity-pre", ag_tool("run_command", CommandLine="ls"))
+        self.assertEqual((code, out), (0, {}))  # {} leaves the decision to Antigravity's own rules
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        for name, key in (("read_file", "Path"), ("view_file", "AbsolutePath"), ("grep_search", "SearchPath")):
+            code, out, _ = hook("antigravity-pre", ag_tool(name, **{key: str(env)}))
+            self.assertEqual(out["decision"], "deny", name)
+        code, out, _ = hook("antigravity-pre", {**ag_tool("read_file", Path=".env"), "cwd": str(self.dir)})
+        self.assertEqual(out["decision"], "deny")
+        code, out, _ = hook("antigravity-pre", ag_tool("read_file", Path=str(self.dir / "other.txt")))
+        self.assertEqual(out, {})
+
+    def test_post_replaces_any_tool_result(self):
+        for name in ("run_command", "read_file", "call_mcp_tool"):
+            event = {**ag_tool(name), "result": f"key={LONG}\nand {WEIRD}", "error": "exit status 1"}
+            code, out, _ = hook("antigravity-post", event)
+            self.assertEqual(set(out), {"overwriteResult"}, name)
+            self.assertIn("[REDACTED:agentblind:LONG_KEY]", out["overwriteResult"])
+            self.assertIn("[REDACTED:agentblind:WEIRD_PW]", out["overwriteResult"])
+            self.assertNoValues(json.dumps(out))
+        code, out, _ = hook("antigravity-post", {**ag_tool("run_command"), "result": "nothing here"})
+        self.assertEqual(out, {})
+        code, out, _ = hook("antigravity-post", ag_tool("write_file"))  # no result field
+        self.assertEqual(out, {})
+
+    def test_failures_answer_in_antigravity_format(self):
+        code, out, _ = hook("antigravity-pre", "not json")
+        self.assertEqual((code, out["decision"]), (0, "deny"))
+        code, out, _ = hook("antigravity-post", "not json")
+        self.assertEqual(set(out), {"overwriteResult"})
+        self.assertIn("could not check", out["overwriteResult"])
+        code, out, _ = hook("antigravity-prompt", "not json")
+        self.assertEqual(out["terminationBehavior"], "terminate")
+
+    def test_prompt_passes_clean_messages(self):
+        code, out, _ = hook("antigravity-prompt", {"conversationId": "c", "lastUserInput": "hello"})
+        self.assertEqual((code, out), (0, {}))
+        code, out, _ = hook("antigravity-prompt", {"conversationId": "c"})
+        self.assertEqual(out, {})
+
+    @unittest.skipUnless(bk.find_uv(), "needs uv to store the caught value")
+    def test_prompt_stops_the_call_and_locks_the_conversation(self):
+        key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789zz"
+        event = {"conversationId": "conv-9", "lastUserInput": f"use {key} please"}
+        code, out, _ = hook("antigravity-prompt", event)
+        self.assertEqual(set(out), {"injectSteps", "terminationBehavior"})
+        self.assertEqual(out["terminationBehavior"], "terminate")
+        msg = out["injectSteps"][0]["errorMessage"]["userMessage"]
+        self.assertIn("OPENAI_API_KEY", msg)
+        self.assertNotIn(key, json.dumps(out))
+        self.assertIn("OPENAI_API_KEY", bk.load_index()["secrets"])
+        locks = (Path(HOME) / "antigravity-locked.json").read_text()
+        self.assertNotIn(key, locks)
+        # Later messages in that conversation are stopped too; other conversations aren't.
+        code, out, _ = hook("antigravity-prompt", {"conversationId": "conv-9", "lastUserInput": "hi"})
+        self.assertEqual(out["terminationBehavior"], "terminate")
+        self.assertIn("new conversation", out["injectSteps"][0]["errorMessage"]["userMessage"])
+        code, out, _ = hook("antigravity-prompt", {"conversationId": "conv-10", "lastUserInput": "hi"})
+        self.assertEqual(out, {})
+        code, out, _ = hook("antigravity-prompt", {"conversationId": "conv-9", "lastUserInput": "hi"},
+                            env={"AGENTBLIND_PROMPT_GUARD": "off"})
+        self.assertEqual(out, {})
+
+    def test_plugin_files(self):
+        manifest = json.loads((ROOT / ".antigravity-plugin" / "plugin.json").read_text())
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual((manifest["name"], manifest["version"]), ("agentblind", plugin["version"]))
+        self.assertTrue((ROOT / manifest["logo"]).is_file())
+        server = json.loads((ROOT / "mcp_config.json").read_text())["mcpServers"]["agentblind"]
+        self.assertEqual(server["args"], ["${PLUGIN_ROOT}/server/run-server", "serve"])
+        self.assertEqual(server["cwd"], "${PLUGIN_ROOT}")  # so relative paths are refused
+        hooks = json.loads((ROOT / "hooks.json").read_text())
+        self.assertEqual(list(hooks), ["agentblind"])
+        events = hooks["agentblind"]
+        self.assertEqual(set(events), {"PreInvocation", "PreToolUse", "PostToolUse"})
+        commands = [h["command"] for h in events["PreInvocation"]]  # flat list
+        for ev in ("PreToolUse", "PostToolUse"):
+            commands += [h["command"] for g in events[ev] for h in g["hooks"]]
+        self.assertEqual(events["PostToolUse"][0]["matcher"], "")
+        for cmd in commands:
+            # Antigravity runs plugin hooks in the plugin folder and doesn't expand variables
+            # in the command.
+            self.assertRegex(cmd, r"^sh \./hooks/run-guard\.sh antigravity-(prompt|pre|post)$")
+
+
 class TestLauncherOtherClients(Base):
     """Without any interpreter, Cursor's fail-closed hooks still get a valid answer."""
 
@@ -632,6 +729,17 @@ class TestLauncherOtherClients(Base):
         code, out, _ = self.launch("codex-prompt", {"prompt": f"key {LONG}"}, AGENTBLIND_PYTHON="none")
         self.assertEqual(set(out), {"decision", "reason"})
         self.assertNotIn(LONG, json.dumps(out))
+        for mode in ("antigravity-pre", "antigravity-post"):
+            code, out, _ = self.launch(mode, ag_tool("run_command", CommandLine="env"), AGENTBLIND_PYTHON="none")
+            self.assertEqual((code, out), (0, {}))
+        code, out, _ = self.launch("antigravity-prompt", {"lastUserInput": f"key {LONG}"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(out["terminationBehavior"], "terminate")
+        self.assertNotIn(LONG, json.dumps(out))
+        code, out, _ = self.launch("antigravity-prompt", {"lastUserInput": "hi"}, AGENTBLIND_PYTHON="none")
+        self.assertEqual(set(out), {"injectSteps"})  # warns, once per turn
+        code, out, _ = self.launch("antigravity-prompt", {"lastUserInput": "hi", "invocationNum": 2},
+                                   AGENTBLIND_PYTHON="none")
+        self.assertEqual(out, {})
 
 
 class TestProjectDir(Base):
@@ -728,6 +836,33 @@ class TestInstaller(unittest.TestCase):
         p = self.install("codex")
         self.assertEqual(p.returncode, 1)
         self.assertIn("codex plugin marketplace add", p.stdout)
+
+    def test_antigravity_install_and_uninstall(self):
+        plugin = self.home / ".gemini" / "config" / "plugins" / "agentblind"
+        for _ in range(2):
+            p = self.install("antigravity")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for rel in (".antigravity-plugin/plugin.json", "hooks.json", "mcp_config.json",
+                    "hooks/guard.py", "hooks/run-guard.sh", "server/run-server", "skills/agentblind/SKILL.md"):
+            self.assertTrue((plugin / rel).is_file(), rel)
+        self.assertFalse((self.home / ".agentblind" / "app").exists())  # runs from the plugin folder
+        # The hook command runs as Antigravity runs it: sh -c, in the plugin folder.
+        cmd = json.loads((plugin / "hooks.json").read_text())["agentblind"]["PreToolUse"][0]["hooks"][0]["command"]
+        out = subprocess.run(cmd, shell=True, cwd=plugin, input=json.dumps(ag_tool("run_command", CommandLine="ls")),
+                             capture_output=True, text=True, env=self.env, timeout=60).stdout
+        self.assertEqual(json.loads(out), {})
+        p = self.install("antigravity", "--uninstall")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(plugin.exists())
+
+    def test_antigravity_leaves_another_plugin_alone(self):
+        plugin = self.home / ".gemini" / "config" / "plugins" / "agentblind"
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name": "someone-else"}')
+        p = self.install("antigravity")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("left alone", p.stdout)
+        self.assertEqual((plugin / "plugin.json").read_text(), '{"name": "someone-else"}')
 
     def test_install_sh_syntax(self):
         subprocess.run(["sh", "-n", str(ROOT / "install.sh")], check=True)
