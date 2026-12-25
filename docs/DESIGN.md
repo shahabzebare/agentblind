@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-14, v0.7.0. Author: Shahab Zebari.
+Status as of 2026-12-19, v0.8.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -32,6 +32,9 @@ only ever handling a secret's **name**.
 | `lib/find-uv.sh` | The uv search shared by the two POSIX launchers: `AGENTBLIND_UV`, PATH, `UV_INSTALL_DIR`, `XDG_BIN_HOME`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`. `find_uv()` in `agentblind_common.py` and `run-server.cmd` mirror it | POSIX `sh` |
 | `desktop/manifest.json` | Claude Desktop extension manifest (MCPB `manifest_version` 0.4, server type `uv`, platforms darwin and win32). Its version must equal `plugin.json`'s (a test checks), and its `tools` list must match the server's (a test checks) | — |
 | `scripts/build_mcpb.py` | Builds `dist/agentblind.mcpb`: stages the manifest, `server/agentblind.py`, `lib/agentblind_common.py` and `LICENSE`, writes `pyproject.toml` from the script's inline metadata, pins `uv.lock`, then runs the pinned `@anthropic-ai/mcpb` CLI to validate and pack. `--smoke` starts the packed server and checks `tools/list` | stdlib; needs uv and npx |
+| `scripts/build_pypi.py` | Builds the PyPI package in `dist/pypi/`: stages `server/agentblind.py` and `lib/agentblind_common.py` as the top-level modules `agentblind` and `agentblind_common`, `docs/pypi.md` as its README and `LICENSE`, writes `pyproject.toml` (hatchling; version from `plugin.json`, dependencies from the script's inline metadata, console script `agentblind = agentblind:main`), runs `uv build`. Checks that `server.json` agrees and that the PyPI README carries `mcp-name:`. `--smoke` installs the wheel in a fresh venv, runs `agentblind list` and checks `tools/list`. `--registry-json OUT --mcpb FILE` writes the `server.json` to publish, adding the release's `.mcpb` and its SHA-256 | stdlib; needs uv |
+| `server.json` | The official MCP Registry entry, `io.github.shahabzebare/agentblind`: the PyPI package run with `uvx agentblind serve` over stdio. The release workflow adds the `.mcpb` package before publishing | — |
+| `glama.json` | Names the GitHub maintainer so the Glama listing can be claimed | — |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt` | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
@@ -223,6 +226,35 @@ non-secret lines so the agent never edits the file), `inject_template`
     there as enabled, the same as one `agy plugin install` put there.
   - Windows: Antigravity runs hooks with `cmd /c` and the server entry uses `sh`, so
     Windows isn't supported yet (same as Codex).
+- **Distribution (v0.8.0).** Checked 2026-12-19 against each store's docs.
+  - PyPI holds the server and CLI only. The hooks need the plugin folder layout and an
+    agent's hook config, which a pip package can't set up, so `docs/pypi.md` sends agent
+    users to the plugin installs. Installed from PyPI, `agentblind.py` sits in
+    site-packages with no `lib/` beside it (`FROM_PYPI`): the "run this in your terminal"
+    hint becomes `agentblind set NAME` (or `uvx agentblind set NAME`), and `screen-test`
+    explains that the screen guard comes with the plugin.
+  - No `pyproject.toml` in the repo: `run-guard.sh` falls back to `uv run --script
+    hooks/guard.py`, and guard.py has no inline metadata, so uv treats a folder with a
+    `pyproject.toml` as a project and installs its dependencies before every hook (a test
+    caught this). The build script writes `pyproject.toml` into a staging folder instead.
+    A test keeps it out of the repo.
+  - Publishing is one GitHub release: `release.yml` attaches the `.mcpb`, publishes to PyPI
+    with trusted publishing (OIDC, GitHub environment `pypi`, no token) and then publishes
+    `server.json` to the MCP Registry with `mcp-publisher login github-oidc` (no secret;
+    the `io.github.shahabzebare/` namespace comes from the repo owner). `mcp-publisher` is
+    pinned by version and SHA-256. The registry checks PyPI ownership through the
+    `mcp-name:` comment in the package README.
+  - Anthropic's directory no longer accepts desktop extensions (`.mcpb`): a local MCP
+    server is listed by submitting the plugin bundle from the developer portal
+    (claude.ai/directory/manage), which serves Claude Code, Cowork and chat. The `.mcpb`
+    stays as a GitHub release download and in the MCP Registry entry.
+  - `claude plugin validate --profile directory` asked for a listing icon:
+    `.claude-plugin/icon.png` (the 512 px logo). The `icon`, `network` and URL fields were
+    left out of `plugin.json` because Claude Code before 2.1.76 rejects unknown keys; the
+    README's "Privacy and network access" section discloses the hosts instead.
+  - Smithery lists local servers from an uploaded `.mcpb`; Glama and mcp.so read the
+    GitHub repo; awesome-mcp-servers takes a PR. These are manual steps in
+    `docs/PUBLISHING.md`.
 - **Relative paths (v0.5.0):** Claude Code sets `CLAUDE_PROJECT_DIR`; Codex starts plugin
   servers in the plugin folder, and other clients may use the home folder or `/`. When the
   server's working folder is one of those, it refuses relative paths and a
@@ -245,6 +277,14 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.8.0: 78 tests, adding the PyPI and registry checks (versions agree across every
+manifest, generated `pyproject.toml`, `server.json` with the `.mcpb` hash, no root
+`pyproject.toml`). The wheel was built, passed `twine check --strict`, installed in a fresh
+venv, ran `agentblind list` and listed all 9 tools over stdio; `server.json`, with and
+without the `.mcpb` entry, passed `mcp-publisher validate` (1.8.41);
+`claude plugin validate --profile directory --strict .` passes. Not yet run: the release
+workflow itself (needs the PyPI trusted publisher and a release).
 
 v0.7.0: 71 tests, adding the Antigravity modes (deny on shell and file tools, `{}` when
 allowed, `overwriteResult` redaction for shell, file and MCP results, failures answering
@@ -367,10 +407,12 @@ copies. The file fallback store is plaintext.
    Windows UIA) and tell the agent.
 4. Grow `tests/` (started in v0.3.0) to cover dialogs, clipboard and the screen guard,
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
-5. Publish: GitHub marketplace, first GitHub release (attaches `agentblind.mcpb`), MCP
-   registry listing, optional PyPI package `agentblind` (would allow a one-click "Add to
-   Cursor" link for the server), Cursor marketplace plugin (`.cursor-plugin/`) and the
-   Codex plugin directory.
+5. Publish. Done in the repo (v0.8.0): PyPI package, MCP Registry entry and the release
+   workflow that publishes both, plugin directory icon, `glama.json`. Waiting on the
+   maintainer's accounts: PyPI trusted publisher, first release, Anthropic directory
+   submission, Smithery, Glama, mcp.so, awesome lists (see `docs/PUBLISHING.md`). Later:
+   a one-click "Add to Cursor" link for the server (now possible with PyPI), Cursor
+   marketplace plugin (`.cursor-plugin/`) and the Codex plugin directory.
 6. Windows live test and polish.
 7. Live test in Cursor, Codex and Antigravity with a real model; Windows support for all
    three. Antigravity: list the plugin in the Antigravity marketplace (partner intake form).

@@ -16,6 +16,8 @@
   <b>Your agent handles the name. AgentBlind handles the key.</b>
 </p>
 
+<!-- mcp-name: io.github.shahabzebare/agentblind -->
+
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -68,7 +70,7 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 | **Cursor** | `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
 | **Antigravity** (app, IDE and CLI) | `agy plugin install https://github.com/shahabzebare/agentblind`, or without the CLI: `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- antigravity` |
 | **Claude Desktop chat** | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
-| **Other MCP agents** | register the MCP server by hand ([below](#other-agents-windsurf-)) |
+| **Other MCP agents** | `uvx agentblind serve` from [PyPI](https://pypi.org/project/agentblind/), or find `io.github.shahabzebare/agentblind` in the [MCP Registry](https://registry.modelcontextprotocol.io/) ([below](#other-agents-windsurf-)) |
 
 > [!NOTE]
 > **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs
@@ -243,19 +245,27 @@ later release to update.
 
 ### Other agents (Windsurf, ...)
 
-Clone this repo and register the MCP server. The tools and the server's built-in
-instructions work everywhere; the guards need the agent's hooks, so you get the server only.
+Register the MCP server from PyPI. The tools and the server's built-in instructions work
+everywhere; the guards need the agent's hooks, so you get the server only.
 
 ```json
 {
   "mcpServers": {
     "agentblind": {
-      "command": "/path/to/agentblind/server/run-server",
-      "args": ["serve"]
+      "command": "uvx",
+      "args": ["agentblind", "serve"]
     }
   }
 }
 ```
+
+`uvx` fetches the [`agentblind` package](https://pypi.org/project/agentblind/) and its three
+dependencies on first start. Or `pip install agentblind` and use `"command": "agentblind"`,
+which also puts the [CLI](#the-cli-for-you-in-your-own-terminal) on your `PATH`. The server
+is listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/) as
+`io.github.shahabzebare/agentblind`, so clients that read the registry can install it from
+there. To run it from a clone of this repo instead, use
+`"command": "/path/to/agentblind/server/run-server"` with the same `args`.
 
 Give the tools full file paths: AgentBlind can't always tell which folder the agent is
 working in, and then it refuses a relative path rather than write to the wrong place.
@@ -371,6 +381,9 @@ Then do a live check in Claude Code with computer use:
 
 ## The CLI (for you, in your own terminal)
 
+With `pip install agentblind` (or `uv tool install agentblind`) the `agentblind` command is
+on your `PATH`. With a plugin install, add an alias:
+
 ```bash
 alias agentblind='/path/to/agentblind/server/run-server'   # after install.sh: ~/.agentblind/app/server/run-server
                                                             # Antigravity: ~/.gemini/config/plugins/agentblind/server/run-server
@@ -468,6 +481,27 @@ agentblind screen-test shot.png              # test the screen guard on a screen
 
 </details>
 
+## Privacy and network access
+
+AgentBlind has no account, no telemetry and no server of its own. Secret values stay in
+your OS keychain (or the file vault described above) and go only where you or the agent
+direct them: a file, a command's environment, the clipboard or the focused field. Names,
+dates and fingerprints stay in `~/.agentblind`.
+
+What reaches the network:
+
+- **uv** downloads the server's Python packages (`mcp`, `keyring`, `pyperclip`) from PyPI,
+  and the screen guard's (`rapidocr-onnxruntime`, `pillow`, `rapidfuzz`), and a Python build
+  from GitHub if you have no suitable Python. This happens on first start and when versions
+  change.
+- **`install.sh`** downloads this repository from GitHub and, if you agree, uv's installer
+  from astral.sh.
+- **`run_with_secrets`** runs the command the agent gives it, which may itself use the
+  network with the secret (that is usually the point, for example `npm publish` with a
+  token). Claude Code's permission prompt shows you the command first.
+
+The OCR for the screen guard runs offline.
+
 ## Platform notes
 
 <details>
@@ -536,6 +570,12 @@ server/agentblind.py               MCP server + CLI (single uv script)
 server/run-server, run-server.cmd  find uv and start the server (POSIX / Windows)
 desktop/manifest.json            Claude Desktop extension manifest (.mcpb)
 scripts/build_mcpb.py            builds dist/agentblind.mcpb (stdlib; needs uv and npx)
+scripts/build_pypi.py            builds the PyPI package in dist/pypi/ (stdlib; needs uv)
+docs/pypi.md                     the PyPI package's page
+server.json                      the official MCP Registry entry
+glama.json                       lets the maintainer claim the Glama listing
+.claude-plugin/icon.png          icon for the Claude plugin directory listing
+docs/PUBLISHING.md               where AgentBlind is listed and how a release reaches each place
 lib/find-uv.sh                   where the POSIX launchers look for uv
 hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction (guard.py also
                                  has codex-*, cursor-* and antigravity-* modes)
@@ -548,17 +588,26 @@ docs/DESIGN.md                   architecture, decisions, test status, roadmap
 docs/assets/                     logo, banners, diagrams and the social preview image
 tests/                           unit tests: python3 -m unittest discover -s tests
 .github/workflows/tests.yml      CI: tests on Linux and macOS, plugin validation, .mcpb build
-.github/workflows/release.yml    attaches agentblind.mcpb to each published release
+.github/workflows/release.yml    on each published release: attaches agentblind.mcpb, publishes
+                                 to PyPI and to the MCP Registry
 ```
 
 GitHub Actions runs the tests on Ubuntu and macOS (Python 3.10 and 3.13) for every push
 and pull request, using the file store so no keychain is touched, and runs
-`claude plugin validate .`. It also builds the Claude Desktop extension, starts the server
-from the packed bundle and checks that it lists all 9 tools.
+`claude plugin validate .`. It also builds the Claude Desktop extension and the PyPI
+package, starts the server from each (the packed bundle, and the wheel installed in a fresh
+venv) and checks that it lists all 9 tools, and validates `server.json` with the MCP
+Registry's `mcp-publisher`.
 
 To build the extension yourself: `python3 scripts/build_mcpb.py --smoke` (needs uv and
-Node's `npx`). Publishing a GitHub release whose tag matches the version in `plugin.json`
-(for example `v0.4.0`) attaches `agentblind.mcpb` to it automatically.
+Node's `npx`). To build the PyPI package: `python3 scripts/build_pypi.py --smoke`. There is
+no `pyproject.toml` in the repo on purpose: uv would treat the plugin folder as a project
+when the hooks run `guard.py`, so the script writes one at build time.
+
+Publishing a GitHub release whose tag matches the version in `plugin.json` (for example
+`v0.8.0`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
+MCP Registry entry. [docs/PUBLISHING.md](docs/PUBLISHING.md) has the one-time setup and the
+release checklist.
 
 </details>
 

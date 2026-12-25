@@ -526,6 +526,71 @@ class TestDesktopExtension(unittest.TestCase):
         self.assertEqual(len(project["dependencies"]), 3)
 
 
+_pspec = importlib.util.spec_from_file_location("build_pypi", ROOT / "scripts" / "build_pypi.py")
+build_pypi = importlib.util.module_from_spec(_pspec)
+_pspec.loader.exec_module(build_pypi)
+
+
+class TestPyPIAndRegistry(unittest.TestCase):
+    """The PyPI package and server.json must stay in step with the plugin and the server."""
+
+    def setUp(self):
+        self.server = json.loads((ROOT / "server.json").read_text())
+        self.version = build_pypi.version()
+
+    def test_checks_pass(self):
+        build_pypi.check()  # exits on a mismatch
+
+    def test_no_pyproject_in_the_repo(self):
+        # uv would treat the plugin folder as a project when the hooks run guard.py.
+        self.assertFalse((ROOT / "pyproject.toml").exists())
+
+    def test_generated_pyproject(self):
+        text = build_pypi.pyproject_text()
+        for dep in ('"mcp>=1.2.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
+            self.assertIn(dep, text)
+        self.assertIn('agentblind = "agentblind:main"', text)
+        self.assertTrue(callable(srv.main))
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("needs Python 3.11+ to parse TOML")
+        project = tomllib.loads(text)["project"]
+        self.assertEqual((project["name"], project["version"]), ("agentblind", self.version))
+        self.assertEqual(project["requires-python"], ">=3.10")
+        self.assertEqual(len(project["dependencies"]), 3)
+
+    def test_every_manifest_has_the_same_version(self):
+        version = self.version
+        for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
+                    ".antigravity-plugin/plugin.json", "desktop/manifest.json", "server.json"):
+            self.assertEqual(json.loads((ROOT / rel).read_text())["version"], version, rel)
+
+    def test_registry_entry_runs_the_server(self):
+        self.assertEqual(self.server["name"], "io.github.shahabzebare/agentblind")
+        pkg = build_pypi.pypi_package(self.server)
+        self.assertEqual((pkg["identifier"], pkg["transport"]["type"]), ("agentblind", "stdio"))
+        self.assertEqual(pkg["packageArguments"], [{"type": "positional", "value": "serve"}])
+        self.assertLessEqual(len(self.server["description"]), 100)
+
+    def test_registry_json_adds_the_mcpb_with_its_hash(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            mcpb, out = Path(tmp) / "agentblind.mcpb", Path(tmp) / "server.json"
+            mcpb.write_bytes(b"not really a bundle")
+            build_pypi.registry_json(out, mcpb, self.version)
+            data = json.loads(out.read_text())
+        kinds = [p["registryType"] for p in data["packages"]]
+        self.assertEqual(kinds, ["pypi", "mcpb"])
+        bundle = data["packages"][1]
+        self.assertEqual(bundle["fileSha256"], hashlib.sha256(b"not really a bundle").hexdigest())
+        self.assertTrue(bundle["identifier"].endswith(f"/v{self.version}/agentblind.mcpb"))
+
+    def test_plugin_layout_is_not_the_pypi_one(self):
+        self.assertFalse(srv.FROM_PYPI)
+        self.assertIn("uv run --script", srv.cli_hint("X"))
+
+
 class TestCodexHooks(Base):
     """codex-* modes: Claude Code's checks, in the output format Codex reads."""
 
