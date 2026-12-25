@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/shahabzebare/agentblind/actions/workflows/tests.yml/badge.svg"></a>
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-8B7CFF">
-  <img alt="Claude Code, Codex, Cursor, Antigravity, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20Antigravity%20%C2%B7%20Claude%20Desktop-3EE6D1">
+  <img alt="Claude Code, GitHub Copilot, Codex, Cursor, OpenCode, Antigravity, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Copilot%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20OpenCode%20%C2%B7%20Antigravity%20%C2%B7%20Claude%20Desktop-3EE6D1">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
 </p>
 
@@ -28,7 +28,7 @@
 
 ---
 
-Coding agents such as Claude Code, Codex, Cursor and Antigravity often stop at *"paste your API key
+Coding agents such as Claude Code, GitHub Copilot, Codex and Cursor often stop at *"paste your API key
 here"*, or refuse to type a key during computer use, because anything you paste into the
 chat goes into the model's context and transcript.
 
@@ -66,17 +66,21 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 | Agent | How |
 | --- | --- |
 | **Claude Code** (CLI, or the Code tab of the desktop app) | `/plugin marketplace add shahabzebare/agentblind`, then `/plugin install agentblind@agentblind` |
+| **GitHub Copilot** (CLI, app and VS Code) | `copilot plugin marketplace add shahabzebare/agentblind`, then `copilot plugin install agentblind@agentblind`, or [install in VS Code](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%3Dshahabzebare%252Fagentblind%26plugin%3Dagentblind) |
 | **Codex CLI** | `codex plugin marketplace add shahabzebare/agentblind`, then `codex plugin add agentblind@agentblind`, then trust the hooks in `/hooks` |
 | **Cursor** | `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- cursor` |
 | **Antigravity** (app, IDE and CLI) | `agy plugin install https://github.com/shahabzebare/agentblind`, or without the CLI: `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- antigravity` |
+| **OpenCode** | `curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh \| sh -s -- opencode` |
+| **Gemini CLI** | the same line, ending in `gemini` |
+| **Devin Desktop** (formerly Windsurf) and Devin CLI | the same line, ending in `devin` |
+| **Kiro, Cline, Junie** (server only, no guards) | the same line, ending in `kiro`, `cline` or `junie` |
 | **Claude Desktop chat** | download [`agentblind.mcpb`](https://github.com/shahabzebare/agentblind/releases/latest/download/agentblind.mcpb) and double-click it |
-| **Other MCP agents** | `uvx agentblind serve` from [PyPI](https://pypi.org/project/agentblind/), or find `io.github.shahabzebare/agentblind` in the [MCP Registry](https://registry.modelcontextprotocol.io/) ([below](#other-agents-windsurf-)) |
+| **Any other MCP app** (server only, no guards) | `uvx agentblind serve` from [PyPI](https://pypi.org/project/agentblind/), or find `io.github.shahabzebare/agentblind` in the [MCP Registry](https://registry.modelcontextprotocol.io/) ([below](#any-other-mcp-app)) |
 
 > [!NOTE]
 > **Requirement:** [uv](https://docs.astral.sh/uv/getting-started/installation/). It runs
 > the server and installs its three Python dependencies (`mcp`, `keyring`, `pyperclip`)
-> automatically. The installer (`install.sh`, for Cursor, Codex and Antigravity) offers to install it
-> for you. The Claude Desktop extension doesn't need it. On Windows, the Claude Code hooks
+> automatically. The installer (`install.sh`) offers to install it for you. The Claude Desktop extension doesn't need it. On Windows, the Claude Code hooks
 > run in Git Bash, so install [Git for Windows](https://git-scm.com/downloads/win).
 
 <details>
@@ -85,8 +89,7 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 <br>
 
 uv runs the server and installs its three Python dependencies automatically. If you don't
-have it, the installer (`install.sh`, for Cursor, Codex and Antigravity) offers to install it for you
-with Astral's official installer. The Claude Desktop extension doesn't need it: it uses
+have it, the installer (`install.sh`) offers to install it for you with Astral's official installer. The Claude Desktop extension doesn't need it: it uses
 Claude Desktop's own uv. The hooks need only Python 3.8+ or uv.
 
 The hooks and the MCP server find uv even when it isn't on the agent's `PATH` (an app
@@ -243,7 +246,83 @@ installs, so a secret stored in one is available in the others. It's built for m
 Windows (Windows is untested). Updates aren't automatic: install the new `.mcpb` from a
 later release to update.
 
-### Other agents (Windsurf, ...)
+### GitHub Copilot and VS Code
+
+Copilot CLI, the Copilot app and VS Code's Copilot agent load the same plugin as Claude Code.
+In a terminal:
+
+```bash
+copilot plugin marketplace add shahabzebare/agentblind
+copilot plugin install agentblind@agentblind
+```
+
+VS Code lists plugins the CLI installed. Without the CLI, open
+[**Install in VS Code**](https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall%3Fsource%3Dshahabzebare%252Fagentblind%26plugin%3Dagentblind)
+(it needs the `chat.plugins.enabled` setting). Then restart and check it with
+`copilot plugin list`, or under **Agent Plugins** in VS Code's Extensions view.
+
+> [!IMPORTANT]
+> In VS Code, pick the **Copilot** agent. The older **Local** agent, which VS Code is
+> retiring, wasn't tested with AgentBlind.
+
+To update: `copilot plugin update agentblind`. To remove: `copilot plugin uninstall agentblind`.
+`curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- copilot` runs the two commands above for you, and installs uv first if you need it.
+
+### OpenCode
+
+In a terminal (macOS or Linux; works with OpenCode 1 and 2):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- opencode
+```
+
+Then restart OpenCode (version 2 also needs `opencode service restart`). A key you paste into
+the chat is stored and replaced by its name, and the message is sent without it.
+
+The installer adds one plugin file, `~/.config/opencode/plugins/agentblind.js`, and the skill.
+Run it again to update; add `--uninstall` to remove it.
+
+### Gemini CLI
+
+In a terminal (macOS or Linux):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- gemini
+```
+
+Gemini CLI shows what the extension adds and asks you to accept it. Restart it afterwards, and
+check with `gemini extensions list`. Google now offers Gemini CLI only to enterprise accounts and
+paid API keys; everyone else has moved to [Antigravity](#antigravity).
+
+### Devin Desktop (formerly Windsurf)
+
+In a terminal (macOS or Linux; also covers Devin CLI):
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- devin
+```
+
+Then restart Devin Desktop. The installer adds the server to `~/.config/devin/mcp_config.json`
+and the guards to `~/.config/devin/config.json`, and keeps your other entries.
+
+> [!WARNING]
+> These guards follow Devin's documentation but **haven't been tried in a live Devin session**.
+> Hiding secrets in output needs Devin CLI 3000.11.205 or later. The older Cascade agent gets the
+> server only.
+
+### Kiro, Cline and Junie
+
+```bash
+curl -LsSf https://raw.githubusercontent.com/shahabzebare/agentblind/main/install.sh | sh -s -- kiro     # or: cline, junie
+```
+
+> [!WARNING]
+> AgentBlind has no guards for these apps, so you get the MCP tools but **none of the
+> guards**. A key pasted into the chat reaches the model, and so does a secret that a command
+> prints. Let the agent call `request_secret` instead of pasting a key.
+
+<a id="other-agents-windsurf-"></a>
+### Any other MCP app
 
 Register the MCP server from PyPI. The tools and the server's built-in instructions work
 everywhere; the guards need the agent's hooks, so you get the server only.
@@ -265,7 +344,18 @@ which also puts the [CLI](#the-cli-for-you-in-your-own-terminal) on your `PATH`.
 is listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/) as
 `io.github.shahabzebare/agentblind`, so clients that read the registry can install it from
 there. To run it from a clone of this repo instead, use
-`"command": "/path/to/agentblind/server/run-server"` with the same `args`.
+`"command": "/path/to/agentblind/server/run-server"` with the same `args`, or run
+`install.sh other`, which installs AgentBlind and prints the entry with the path filled in.
+
+Some apps use another key. In Zed's `settings.json`, for example:
+
+```json
+{
+  "context_servers": {
+    "agentblind": { "command": "uvx", "args": ["agentblind", "serve"] }
+  }
+}
+```
 
 Give the tools full file paths: AgentBlind can't always tell which folder the agent is
 working in, and then it refuses a relative path rather than write to the wrong place.
@@ -287,7 +377,7 @@ Just ask for the task. The agent handles the rest:
 - 💬 `/agentblind:add DB_PASSWORD production MySQL` stores a secret from the chat box, through
   the dialog.
 - 💬 `/agentblind:list` (or `/agentblind:list stripe` to filter) shows what is stored. In
-  Codex, Cursor, Antigravity or Claude Desktop, ask *"list my AgentBlind secrets"*: the agent calls
+  other agents, ask *"list my AgentBlind secrets"*: the agent calls
   `list_secrets`. Either way you get names only, never values:
 
   ```
@@ -325,12 +415,12 @@ Just ask for the task. The agent handles the rest:
 | 🖼️ **Screen guard** (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
 | 📘 **Skill + `/agentblind:add` and `/agentblind:list` commands** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
 
-The hooks run in Claude Code, Codex, Cursor and Antigravity, but each agent lets a hook do
-different things, so the protection differs:
+Each agent lets a hook do different things, and some have no hooks at all, so the protection
+differs:
 
 ### What each agent gets
 
-| Protection | Claude Code | Codex | Cursor | Antigravity | Claude Desktop chat |
+| Protection | Claude Code | Codex | Cursor | Antigravity | Claude Desktop chat, Kiro, Cline, Junie, other MCP apps |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | The 9 MCP tools (never return a value; `run_with_secrets` and `view_masked` redact) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Skill (how to work with secrets) | ✅ | ✅ | ➖ server's built-in instructions only | ✅ | ➖ same |
@@ -342,6 +432,20 @@ different things, so the protection differs:
 | A guard that crashes or times out blocks the action | ✅ | ❌ Codex lets the action through | ✅ `failClosed` | ❌ Antigravity lets the action through | n/a |
 
 In Codex, the guards run only after you trust them in `/hooks`.
+
+| Protection | GitHub Copilot, VS Code | OpenCode | Gemini CLI | Devin (from its docs, not tried live) |
+| --- | :---: | :---: | :---: | :---: |
+| The 9 MCP tools | ✅ | ✅ | ✅ | ✅ |
+| Skill | ✅ | ✅ | ✅ | ➖ server's built-in instructions only |
+| A key pasted into the chat never reaches the model, and is stored | ✅ blocked | ✅ replaced by its name, and the message is sent | ✅ blocked | ✅ blocked |
+| Commands that would print a secret are blocked | ✅ | ✅ | ✅ | ✅ |
+| File reads of protected files are blocked | ✅ | ✅ | ✅ but not files you add with `@` | ✅ |
+| A stored secret in a tool's output is hidden | ✅ including failed commands, but not the error text of a tool that fails outright | ✅ everything sent to the model, error text included | ✅ every tool, including failed commands | ✅ Devin CLI 3000.11.205 or later |
+| Screen guard for computer use | ❌ | ❌ | ❌ | ❌ |
+| A guard that crashes or times out blocks the action | ⚠️ a crash does before a tool runs; a timeout lets it through | ✅ | ❌ Gemini CLI lets the action through | ✅ `fail_closed` |
+
+GitHub Copilot was tested with Copilot CLI. VS Code uses the same agent and plugin format, but
+AgentBlind hasn't been tried inside VS Code itself yet.
 
 ## Screen guard (computer use)
 
@@ -418,7 +522,7 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   is blocked rather than let through. If output redaction itself fails, the output is hidden.
 
 <details>
-<summary><b>The full list</b>: screen guard limits, clipboard history, storage, failing commands, files Claude touched, Claude Desktop, Codex, Cursor, Antigravity, relative paths, short values</summary>
+<summary><b>The full list</b>: screen guard limits, clipboard history, storage, failing commands, files Claude touched, each agent's gaps, relative paths, short values</summary>
 
 <br>
 
@@ -471,6 +575,19 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   its own rather than through a tool (an open editor tab or an @-mentioned file) doesn't
   pass through a hook, so don't point it at files that hold secrets. Tested against the
   Antigravity CLI 1.5.30's plugin loader and hook contract; not yet tried live with a model.
+- **GitHub Copilot.** Copilot lets an action through when a hook times out, and gives hooks no way
+  to change the error text of a tool that fails outright. A failed shell command is covered. A
+  blocked message can stay in Copilot's local session files.
+- **OpenCode.** The plugin checks every message again just before it goes to the model, so a
+  stored secret is hidden wherever it came from. If the check fails, the request is stopped.
+  `opencode run "..."` can leave a pasted key in OpenCode's local logs, because the key is part
+  of the command line.
+- **Gemini CLI.** It lets an action through when a hook crashes or times out. Files you add to a
+  message with `@` don't pass through a hook. A blocked message can stay in Gemini CLI's local
+  chat files.
+- **Devin.** The guards were written from Devin's documentation and tested only with events
+  shaped like the documented ones. Check them with a dummy secret before you rely on them.
+- **Kiro, Cline, Junie and other MCP apps.** Server only: the same gaps as Claude Desktop chat.
 - **Relative paths.** Codex and Antigravity start a plugin's server in the plugin's folder, and other
   agents may start it in your home folder, so the server can't always tell which project
   you mean. Then it refuses relative paths (and a `run_with_secrets` without `cwd`) and
@@ -578,7 +695,8 @@ glama.json                       lets the maintainer claim the Glama listing
 docs/PUBLISHING.md               where AgentBlind is listed and how a release reaches each place
 lib/find-uv.sh                   where the POSIX launchers look for uv
 hooks/hooks.json, hooks/guard.py prompt guard, read guard, output redaction (guard.py also
-                                 has codex-*, cursor-* and antigravity-* modes)
+                                 has a set of modes for each other agent)
+opencode/agentblind.js           OpenCode plugin: the server and the guards, for OpenCode 1 and 2
 hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)
@@ -605,7 +723,7 @@ no `pyproject.toml` in the repo on purpose: uv would treat the plugin folder as 
 when the hooks run `guard.py`, so the script writes one at build time.
 
 Publishing a GitHub release whose tag matches the version in `plugin.json` (for example
-`v0.8.0`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
+`v0.9.0`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
 MCP Registry entry. [docs/PUBLISHING.md](docs/PUBLISHING.md) has the one-time setup and the
 release checklist.
 

@@ -1,10 +1,10 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-19, v0.8.0. Author: Shahab Zebari.
+Status as of 2026-12-25, v0.9.0. Author: Shahab Zebari.
 
 ## Problem
 
-Coding agents (Claude Code, Codex, Cursor, Antigravity) and computer-use agents stall at "paste your API
+Coding agents (Claude Code, GitHub Copilot, Codex, Cursor, OpenCode, Antigravity) and computer-use agents stall at "paste your API
 key here", or refuse to type a key, because anything pasted into the chat lands in the
 model's context and transcript. AgentBlind lets the agent finish the configuration while
 only ever handling a secret's **name**.
@@ -36,14 +36,15 @@ only ever handling a secret's **name**.
 | `server.json` | The official MCP Registry entry, `io.github.shahabzebare/agentblind`: the PyPI package run with `uvx agentblind serve` over stdio. The release workflow adds the `.mcpb` package before publishing | — |
 | `glama.json` | Names the GitHub maintainer so the Glama listing can be claimed | — |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
-| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt` | stdlib only (fast: ~60 ms) |
+| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt`; the same three for `gemini-*`, `devin-*` and `opencode-*`. GitHub Copilot uses the plain modes and is recognised by its event | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
 | `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
 | `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
 | `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json` | Antigravity plugin. `.antigravity-plugin/` wins over a root `plugin.json`; without either, `agy plugin install` converts the Claude Code plugin, which drops the server (declared inline in `plugin.json`) and the prompt guard, and keeps Claude-format hooks that can't read Antigravity's events. Antigravity reads `mcp_config.json`, `hooks.json` and `skills/` only from the plugin root (it ignores `hooks/hooks.json` and `commands/`). The MCP entry runs `sh ${PLUGIN_ROOT}/server/run-server serve` with `cwd: ${PLUGIN_ROOT}` (the variable is expanded in `args`, `cwd` and `env`, not in `command`). Hooks run via `sh -c` in the plugin folder, so they call `sh ./hooks/run-guard.sh antigravity-*` | — |
-| `install.sh` | One-line installer (`curl ... \| sh -s -- cursor\|codex\|antigravity`): finds uv or offers Astral's installer (`--yes` to skip the question), downloads the repo tarball (`AGENTBLIND_REF`, default `main`) unless run from a checkout, then runs `scripts/install.py` with uv | POSIX `sh`, curl or wget |
-| `scripts/install.py` | Cursor: copies the runtime to `~/.agentblind/app` (one-step swap), warms uv's cache, merges `~/.cursor/mcp.json` and `~/.cursor/hooks.json` (keeps other entries, backs each file up once to `FILE.agentblind.bak`, refuses invalid JSON, replaces its own entries on a re-run). Codex: runs `codex plugin marketplace add` and `codex plugin add`. Antigravity: copies the runtime plus the Antigravity files straight to `~/.gemini/config/plugins/agentblind` (what `agy plugin install` does; the app, IDE and CLI load that folder), refusing a folder there that isn't AgentBlind's. `--uninstall` removes only AgentBlind's entries | stdlib only |
+| `opencode/agentblind.js` | OpenCode plugin for versions 1 and 2 (one default export with `id`, `server` for v1 and `setup` for v2): registers the MCP server and calls `run-guard.sh opencode-*` for prompts, tool calls, tool results and every list of messages sent to the model | Node or Bun built-ins only |
+| `install.sh` | One-line installer (`curl ... \| sh -s -- cursor\|codex\|antigravity\|copilot\|opencode\|gemini\|devin\|kiro\|cline\|junie\|other`): finds uv or offers Astral's installer (`--yes` to skip the question), downloads the repo tarball (`AGENTBLIND_REF`, default `main`) unless run from a checkout, then runs `scripts/install.py` with uv | POSIX `sh`, curl or wget |
+| `scripts/install.py` | Cursor: copies the runtime to `~/.agentblind/app` (one-step swap), warms uv's cache, merges `~/.cursor/mcp.json` and `~/.cursor/hooks.json` (keeps other entries, backs each file up once to `FILE.agentblind.bak`, refuses invalid JSON, replaces its own entries on a re-run). Codex: runs `codex plugin marketplace add` and `codex plugin add`. Antigravity: copies the runtime plus the Antigravity files straight to `~/.gemini/config/plugins/agentblind` (what `agy plugin install` does; the app, IDE and CLI load that folder), refusing a folder there that isn't AgentBlind's. Copilot: runs `copilot plugin marketplace add` and `copilot plugin install`. OpenCode: a one-line `~/.config/opencode/plugins/agentblind.js` that re-exports the app copy, plus the skill. Gemini CLI: writes an extension to `~/.agentblind/gemini-extension` and hands the terminal to `gemini extensions install`, so the user answers Gemini's own consent prompts. Devin: merges `~/.config/devin/mcp_config.json` and `config.json`. Kiro, Cline, Junie: the server entry in each app's MCP file. `other`: prints the entry. `--uninstall` removes only AgentBlind's entries | stdlib only |
 | `tests/test_agentblind.py` | Unit tests for the server, lib and hooks | stdlib `unittest`; tests that need uv skip without it |
 | `skills/agentblind/SKILL.md` | Teaches the agent the workflow | — |
 | `commands/add.md` | `/agentblind:add NAME [purpose]` | — |
@@ -127,6 +128,26 @@ non-secret lines so the agent never edits the file), `inject_template`
   only help when guard.py itself catches the error. Without any interpreter,
   `run-guard.sh` answers `{}`, still stops an obvious key, and warns once per turn
   (protojson omits `invocationNum` when it is 0).
+- **GitHub Copilot** (plain `pre`/`post`/`prompt`): Copilot runs the Claude Code plugin's
+  `hooks/hooks.json` and maps its tool names to Claude's, but sends the result as
+  `tool_result: {result_type, text_result_for_llm}` and ignores `updatedToolOutput`. guard.py
+  recognises it by that field, or by `COPILOT_PLUGIN_ROOT` equal to `CLAUDE_PLUGIN_ROOT` (a
+  Claude Code started from a Copilot hook inherits only the first), and answers
+  `modifiedResult`. File tools pass `path`. No exit trap: PostToolUse runs for failed shell
+  commands too.
+- **Gemini CLI** (`gemini-*`: BeforeTool, AfterTool, BeforeAgent): denies with
+  `decision: "deny"` and a reason. AfterTool can't rewrite a result, but a deny replaces it
+  with the reason, so the reason is the redacted output. A denied BeforeAgent drops the message.
+- **Devin** (`devin-*`: PreToolUse, PostToolUse, UserPromptSubmit in `config.json`): a block is
+  exit code 2 with the reason on stderr, plus the JSON decision on stdout. Redaction uses
+  `updatedToolOutput` in the shape of `tool_response`. All three set `fail_closed`.
+- **OpenCode** (`opencode-*`): a small protocol of our own with the plugin. `opencode-pre` takes
+  `{tool, args, cwd}` and answers `{deny}` or `{}`; `opencode-post` and `opencode-prompt` take
+  `{texts}` and answer `{texts}` with secrets hidden, `{}` when nothing changed, or `{block}`
+  when the check failed. The plugin sends each distinct string once and remembers the answer
+  until `index.json` changes. A failed check throws, which stops the tool call or the request;
+  a failed prompt check replaces the message with a notice, because OpenCode shows a thrown
+  prompt error only as "Unexpected server error".
 - **AgentBlind's own tools** (`view_masked`, `run_with_secrets`) load every stored value and
   replace each form of it down to 4 characters, so short values are hidden there too.
 - **screen guard:** RapidOCR reads each image. Wide or low-confidence lines are re-read in
@@ -255,6 +276,23 @@ non-secret lines so the agent never edits the file), `inject_template`
   - Smithery lists local servers from an uploaded `.mcpb`; Glama and mcp.so read the
     GitHub repo; awesome-mcp-servers takes a PR. These are manual steps in
     `docs/PUBLISHING.md`.
+- **More agents (v0.9.0).** Checked 2026-12 against each app's docs and, where a CLI could run
+  against a local fake model server, against the real CLI.
+  - Which ones: GitHub Copilot was the most used agent AgentBlind didn't cover, then OpenCode
+    (JetBrains developer survey, August 2026). Gemini CLI and Windsurf (renamed Devin Desktop in
+    June 2026) have hooks and were asked for. Kiro, Cline and Junie get the server only.
+  - Copilot: no second plugin. It already installed the Claude Code one, and only output
+    redaction was broken: `updatedToolOutput` is ignored, so a secret in a command's output
+    reached the model. Fixing guard.py covers Copilot CLI, the app and VS Code together.
+  - OpenCode: a JS plugin is the only way to hook it. It also filters every message list just
+    before it is sent, which covers tool errors and anything no tool hook sees. The guards stay in
+    guard.py, so there is one set of rules. A pasted key is replaced rather than blocked because
+    neither version has a clean way to reject a message.
+  - Gemini CLI skips an extension copied into its folder by hand (no install record), so the
+    installer uses `gemini extensions install` and never passes `--consent`: that answer is the
+    user's.
+  - Devin: hooks written from the docs. `updatedToolOutput`'s exact shape isn't documented.
+  - No guards are claimed where they don't run: the installer and README say "server only".
 - **Relative paths (v0.5.0):** Claude Code sets `CLAUDE_PROJECT_DIR`; Codex starts plugin
   servers in the plugin folder, and other clients may use the home folder or `/`. When the
   server's working folder is one of those, it refuses relative paths and a
@@ -277,6 +315,22 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.9.0: 100 tests, adding the Copilot, Gemini, Devin and OpenCode modes, the OpenCode plugin
+driven by Node with stand-ins for both versions, `run-guard.sh` without an interpreter, and
+install and uninstall for each new app. By hand, the real CLIs ran against a fake model server
+whose requests were searched for a stored dummy secret:
+
+- GitHub Copilot CLI 1.0.129, plugin installed by `install.sh`: `cat`, a failing `cat`, file view,
+  grep and base64 output redacted; `cat .env`, viewing `.env` and `echo $VAR` denied; a pasted key
+  sent no request; a crashed guard hid the output. The plugin before this change leaked output.
+- OpenCode 1.19.6 and 2.6.7: shell, failing shell, read, grep and tool error text redacted; a pasted
+  key and a pasted stored secret replaced before sending; `.env` denied; v2's nested Code Mode
+  calls covered; a crashed guard stopped the request. Version 1 stalled at startup twice in about
+  25 runs, before any request, while installing its own plugin dependencies behind the sandbox's
+  proxy; it did not recur in 9 later runs with the plugin.
+- Gemini CLI 0.74.1, installed through its own consent prompts: shell, read and grep redacted,
+  `cat .env` denied, a pasted key sent no request, a guard error hid the result.
 
 v0.8.0: 78 tests, adding the PyPI and registry checks (versions agree across every
 manifest, generated `pyproject.toml`, `server.json` with the `.mcpb` hash, no root
@@ -363,6 +417,10 @@ grab. Fail-closed path. `claude plugin validate` passes.
 
 ## Not yet tested
 
+A live Devin Desktop or Devin CLI session: every guard there follows the docs only. AgentBlind
+inside VS Code and the Copilot app (only Copilot CLI ran). Kiro, Cline and Junie reading the entry
+the installer writes. The new installers on macOS (CI runs the unit tests there).
+
 A live Cursor (Grok Build) session: the hooks' answers, whether `permission: "allow"` skips
 Cursor's own command approval, whether `updated_mcp_tool_output` takes the shape AgentBlind
 sends, and the MCP server's working folder. Codex's `/hooks` trust screen and the Codex
@@ -396,7 +454,11 @@ reaches the model, and other extensions' output is not redacted. In Cursor, shel
 isn't redacted (Cursor can replace only MCP output). In Codex, the guards fail open and run
 only after the user trusts them. In Antigravity, the guards fail open, a pasted key stays
 in the conversation (which is then locked), and content Antigravity attaches to the chat
-without a tool call (an open editor tab, an @-mentioned file) isn't checked. OCR can miss text it can't detect. Clipboard-history apps may record
+without a tool call (an open editor tab, an @-mentioned file) isn't checked. In Copilot, a hook that
+times out lets the action through and the error text of a tool that fails outright isn't checked. In
+Gemini CLI, the guards fail open and files added with `@` aren't checked. In Kiro, Cline, Junie and
+other MCP apps there are no guards at all. If `index.json` can't be parsed it counts as empty, so in
+every agent the guards have nothing to match until it is repaired. OCR can miss text it can't detect. Clipboard-history apps may record
 copies. The file fallback store is plaintext.
 
 ## Roadmap
@@ -414,5 +476,5 @@ copies. The file fallback store is plaintext.
    a one-click "Add to Cursor" link for the server (now possible with PyPI), Cursor
    marketplace plugin (`.cursor-plugin/`) and the Codex plugin directory.
 6. Windows live test and polish.
-7. Live test in Cursor, Codex and Antigravity with a real model; Windows support for all
-   three. Antigravity: list the plugin in the Antigravity marketplace (partner intake form).
+7. Live test in Cursor, Codex, Antigravity, Devin and VS Code with a real model; Windows
+   support beyond Claude Code. Antigravity: list the plugin in the Antigravity marketplace (partner intake form).
