@@ -10,8 +10,8 @@ Windows Credential Manager, Linux Secret Service). The agent works only with the
 config file, a command's environment, your clipboard, or the focused field during computer
 use. No tool, log or error ever returns a secret value.
 
-This package is the MCP server and the `agentblind` CLI. For Claude Code, Codex, Cursor and
-Antigravity, install the plugin instead: it adds guards (agent hooks) that block a key pasted
+This package is the MCP server and the `agentblind` CLI. For Claude Code, GitHub Copilot, Codex,
+Cursor, OpenCode and Antigravity, install the plugin instead: it adds guards (agent hooks) that block a key pasted
 into the chat, block `cat .env`, and redact secrets from tool output. See the
 [README](https://github.com/shahabzebare/agentblind#install).
 

@@ -806,6 +806,23 @@ class TestLauncherOtherClients(Base):
                                    AGENTBLIND_PYTHON="none")
         self.assertEqual(out, {})
 
+    def test_no_interpreter_newer_clients(self):
+        for mode in ("gemini-pre", "gemini-post", "devin-pre", "devin-post"):
+            code, out, _ = self.launch(mode, {"tool_name": "x"}, AGENTBLIND_PYTHON="none")
+            self.assertEqual(code, 0, mode)
+            self.assertNotIn("decision", out or {}, mode)
+        for mode in ("opencode-pre", "opencode-post"):
+            self.assertEqual(self.launch(mode, {"tool": "x"}, AGENTBLIND_PYTHON="none")[1], {}, mode)
+        prompts = {"gemini-prompt": "prompt", "devin-prompt": "prompt", "opencode-prompt": "texts"}
+        for mode, field in prompts.items():
+            wrap = (lambda x: [x]) if field == "texts" else (lambda x: x)
+            code, out, err = self.launch(mode, {field: wrap("hi")}, AGENTBLIND_PYTHON="none")
+            self.assertEqual(code, 0, mode)
+            self.assertFalse({"decision", "block"} & set(out or {}), mode)
+            code, out, err = self.launch(mode, {field: wrap(f"key {LONG}")}, AGENTBLIND_PYTHON="none")
+            self.assertTrue(code == 2 or {"decision", "block"} & set(out), mode)
+            self.assertNotIn(LONG, json.dumps(out) + err)
+
 
 class TestProjectDir(Base):
     """Codex starts plugin servers in the plugin folder: relative paths must not land there."""
@@ -831,8 +848,219 @@ class TestProjectDir(Base):
                 os.environ["CLAUDE_PROJECT_DIR"] = old_env
 
 
+class TestCopilotHooks(Base):
+    """GitHub Copilot runs the Claude Code plugin's own hooks, with its own result fields."""
+
+    ROOTS = {"COPILOT_PLUGIN_ROOT": "/p", "CLAUDE_PLUGIN_ROOT": "/p"}
+
+    def test_post_replaces_the_result(self):
+        for kind in ("success", "failure"):
+            event = {"tool_name": "Bash", "tool_result": {"result_type": kind, "text_result_for_llm": f"k={LONG}\n"}}
+            code, out, _ = hook("post", event)
+            self.assertEqual(out["modifiedResult"], {
+                "resultType": kind, "textResultForLlm": "k=[REDACTED:agentblind:LONG_KEY]\n"})
+            self.assertNoValues(json.dumps(out))
+        event["tool_result"]["text_result_for_llm"] = "nothing here"
+        self.assertEqual(hook("post", event)[:2], (0, None))
+
+    def test_post_failure_hides_output(self):
+        (Path(HOME) / "index.json").write_text('{"salt": "zz", "secrets": {"A": {"fps": [{"prefix": "x"}]}}}')
+        code, out, err = hook("post", {"tool_name": "Bash", "tool_result": {
+            "result_type": "success", "text_result_for_llm": f"k={LONG}"}})
+        self.assertIn("could not check", out["modifiedResult"]["textResultForLlm"])
+        self.assertNoValues(json.dumps(out) + err)
+
+    def test_pre_denies_and_does_not_wrap(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        code, out, _ = hook("pre", {"tool_name": "Read", "tool_input": {"path": str(env)}}, self.ROOTS)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        event = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
+        self.assertEqual(hook("pre", event, self.ROOTS)[:2], (0, None))
+        # Claude Code started from a Copilot hook inherits one variable: still Claude Code.
+        code, out, _ = hook("pre", event, {**self.ROOTS, "CLAUDE_PLUGIN_ROOT": "/other"})
+        self.assertIn("updatedInput", out["hookSpecificOutput"])
+
+
+class TestGeminiHooks(Base):
+    """gemini-* modes, in the output format Gemini CLI reads."""
+
+    def test_pre(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        for tool, args in (("run_shell_command", {"command": "cat .env"}), ("read_file", {"file_path": ".env"}),
+                           ("read_many_files", {"include": ["a.txt", ".env"]})):
+            code, out, _ = hook("gemini-pre", {"tool_name": tool, "tool_input": args, "cwd": str(self.dir)})
+            self.assertEqual(out["decision"], "deny", tool)
+            self.assertIn("AgentBlind blocked this", out["reason"])
+        for tool, args in (("run_shell_command", {"command": "ls"}), ("read_file", {"file_path": "a.txt"}),
+                           ("mcp_agentblind_view_masked", {"path": str(env)})):
+            event = {"tool_name": tool, "tool_input": args, "cwd": str(self.dir)}
+            self.assertEqual(hook("gemini-pre", event)[:2], (0, None), tool)
+
+    def test_post_replaces_the_result(self):
+        for content in (f"k={LONG}", {"text": f"k={LONG}"}, [{"text": "a"}, {"text": f"k={LONG}"}]):
+            code, out, _ = hook("gemini-post", {"tool_name": "read_file", "tool_response": {
+                "llmContent": content, "returnDisplay": f"k={LONG}"}})
+            self.assertEqual(out["decision"], "deny")
+            self.assertIn("k=[REDACTED:agentblind:LONG_KEY]", out["reason"])
+            self.assertNoValues(json.dumps(out))
+        event = {"tool_name": "read_file", "tool_response": {"llmContent": "fine", "returnDisplay": ""}}
+        self.assertEqual(hook("gemini-post", event)[:2], (0, None))
+        self.assertIn("could not check", hook("gemini-post", "not json")[1]["reason"])
+
+    def test_prompt(self):
+        self.assertEqual(hook("gemini-prompt", {"prompt": "hello"})[:2], (0, None))
+        self.assertEqual(hook("gemini-prompt", "not json")[1]["decision"], "deny")
+
+
+class TestDevinHooks(Base):
+    """devin-* modes: exit code 2 blocks, with the reason on stderr and in a block decision."""
+
+    def test_pre(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        for tool, args in (("exec", {"command": "printenv LONG_KEY"}), ("read", {"file_path": str(env)})):
+            code, out, err = hook("devin-pre", {"tool_name": tool, "tool_input": args})
+            self.assertEqual((code, out["decision"]), (2, "block"), tool)
+            self.assertIn("AgentBlind blocked this", err)
+        self.assertEqual(hook("devin-pre", {"tool_name": "exec", "tool_input": {"command": "ls"}})[:2], (0, None))
+
+    def test_post_keeps_the_result_shape(self):
+        code, out, _ = hook("devin-post", {"tool_name": "exec", "tool_response": {
+            "success": True, "output": f"k={LONG}", "error": None}})
+        self.assertEqual(out["hookSpecificOutput"]["updatedToolOutput"], {
+            "success": True, "output": "k=[REDACTED:agentblind:LONG_KEY]", "error": None})
+        self.assertNoValues(json.dumps(out))
+
+    def test_prompt(self):
+        self.assertEqual(hook("devin-prompt", {"prompt": "hello"})[:2], (0, None))
+        code, out, _ = hook("devin-prompt", "not json")
+        self.assertEqual((code, out["decision"]), (2, "block"))
+
+
+class TestOpenCodeGuard(Base):
+    """opencode-* modes: the protocol opencode/agentblind.js speaks."""
+
+    def test_pre(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        for tool, args in (("bash", {"command": "cat .env"}), ("shell", {"command": "cat .env"}),
+                           ("read", {"filePath": str(env)}), ("read", {"path": ".env"})):
+            code, out, _ = hook("opencode-pre", {"tool": tool, "args": args, "cwd": str(self.dir)})
+            self.assertIn("AgentBlind blocked this", out["deny"], tool)
+        self.assertEqual(hook("opencode-pre", {"tool": "bash", "args": {"command": "ls"}})[1], {})
+
+    def test_post(self):
+        code, out, _ = hook("opencode-post", {"texts": ["a", f"k={LONG}"]})
+        self.assertEqual(out, {"texts": ["a", "k=[REDACTED:agentblind:LONG_KEY]"]})
+        self.assertEqual(hook("opencode-post", {"texts": ["a", "b"]})[1], {})
+        for bad in ("not json", {"texts": "x"}, {}):
+            self.assertIn("could not check", hook("opencode-post", bad)[1]["block"])
+
+    def test_prompt_hides_a_stored_secret(self):
+        self.assertEqual(hook("opencode-prompt", {"texts": ["hello"]})[1], {})
+        code, out, _ = hook("opencode-prompt", {"texts": [f"my password is {WEIRD} ok"]})
+        self.assertEqual(out, {"texts": ["my password is [REDACTED:agentblind:WEIRD_PW] ok"]})
+        self.assertIn("block", hook("opencode-prompt", "not json")[1])
+
+    def test_prompt_never_passes_on_a_key_it_could_not_store(self):
+        key = "ghp_" + "aB3dE6gH9j" * 4
+        code, out, err = hook("opencode-prompt", {"texts": [f"use {key}."]}, {"AGENTBLIND_UV": "", "PATH": "/nonexistent",
+                                                                             "HOME": str(self.dir)})
+        self.assertNotIn(key, json.dumps(out) + err)
+        self.assertIn("GITHUB_TOKEN", out["texts"][0])
+
+    @unittest.skipUnless(shutil.which("uv"), "needs uv")
+    def test_prompt_stores_a_pasted_key(self):
+        key = "ghp_" + "aB3dE6gH9j" * 4
+        code, out, err = hook("opencode-prompt", {"texts": [f"use {key} please"]})
+        self.assertNotIn(key, json.dumps(out) + err)
+        self.assertIn("saved in the user's keychain as GITHUB_TOKEN", out["texts"][0])
+        self.assertIn("GITHUB_TOKEN", bk.load_index()["secrets"])
+
+
+# Loads the plugin the way OpenCode 1 and 2 do, with stand-in hosts, and prints what it did.
+OPENCODE_HOST = """
+const plugin = (await import(process.argv[1])).default
+const { secret, env } = JSON.parse(process.argv[2])
+const failed = async (run) => { try { await run(); return "" } catch (error) { return error.message } }
+const result = { v1: {}, v2: {} }
+
+const v1 = await plugin.server({ directory: process.cwd() })
+const config = {}
+await v1.config(config)
+result.v1.mcp = config.mcp.agentblind
+const part = { type: "text", text: `hi ${secret}` }
+await v1["chat.message"]({}, { parts: [part, { type: "file" }] })
+result.v1.prompt = part.text
+result.v1.denied = await failed(() => v1["tool.execute.before"]({ tool: "read" }, { args: { filePath: env } }))
+result.v1.allowed = await failed(() => v1["tool.execute.before"]({ tool: "bash" }, { args: { command: "ls" } }))
+const out = { title: "t", output: secret, metadata: { output: secret } }
+await v1["tool.execute.after"]({ tool: "bash" }, out)
+const messages = [{ parts: [{ state: { error: `not found: ${secret}` } }] }, { parts: [] }]
+const second = messages[1]
+await v1["experimental.chat.messages.transform"]({}, { messages })
+Object.assign(result.v1, { out, messages, untouched: messages[1] === second })
+
+const hooks = {}
+const domain = { hook: async (name, run) => { hooks[name] = run } }
+const servers = new Map()
+await plugin.setup({ location: { directory: process.cwd() }, session: domain, tool: domain,
+  mcp: { transform: async (edit) => edit(servers) } })
+result.v2.mcp = servers.get("agentblind")
+const prompt = { prompt: { text: `hi ${secret}` } }
+await hooks.prompt(prompt)
+result.v2.prompt = prompt.prompt.text
+result.v2.denied = await failed(() => hooks["execute.before"]({ tool: "shell", input: { command: `cat ${env}` } }))
+const after = { status: "completed", result: { output: { output: secret }, content: [{ type: "text", text: secret }] } }
+await hooks["execute.after"](after)
+const context = { messages: [Object.freeze({ role: "tool", content: [{ result: { value: secret } }] })] }
+await hooks.context(context)
+Object.assign(result.v2, { after, context, hooks: Object.keys(hooks) })
+await plugin.setup({}) // OpenCode 1 calls setup() too, with less in it
+console.log(JSON.stringify(result))
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class TestOpenCodePlugin(Base):
+    def run_host(self, secret, env):
+        p = subprocess.run(["node", "--input-type=module", "-e", OPENCODE_HOST,
+                            (ROOT / "opencode" / "agentblind.js").as_uri(),
+                            json.dumps({"secret": secret, "env": str(env)})],
+                           capture_output=True, text=True, cwd=self.dir, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def test_both_versions(self):
+        env = self.dir / ".env"
+        srv.op_write_env(str(env), {"K": "LONG_KEY"})
+        raw = self.run_host(WEIRD, env)
+        self.assertNoValues(raw)
+        out = json.loads(raw)
+        for v in ("v1", "v2"):
+            self.assertEqual(out[v]["prompt"], "hi [REDACTED:agentblind:WEIRD_PW]", v)
+            self.assertIn("AgentBlind blocked this", out[v]["denied"], v)
+            self.assertEqual(out[v]["mcp"]["command"], [str(ROOT / "server" / "run-server"), "serve"], v)
+        self.assertEqual(out["v1"]["allowed"], "")
+        self.assertTrue(out["v1"]["untouched"])
+        self.assertEqual(set(out["v2"]["hooks"]), {"prompt", "execute.before", "execute.after", "context",
+                                                   "compaction", "generate", "title"})
+
+    def test_a_broken_guard_stops_everything(self):
+        (Path(HOME) / "index.json").write_text('{"salt": "zz", "secrets": {"A": {"fps": [{"prefix": "x"}]}}}')
+        p = subprocess.run(["node", "--input-type=module", "-e", OPENCODE_HOST,
+                            (ROOT / "opencode" / "agentblind.js").as_uri(),
+                            json.dumps({"secret": LONG, "env": "x"})],
+                           capture_output=True, text=True, cwd=self.dir, timeout=120)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("AgentBlind could not check this", p.stderr)
+        self.assertNoValues(p.stdout + p.stderr.split("Node.js")[0].split("Error:", 1)[1])
+
+
 class TestInstaller(unittest.TestCase):
-    """scripts/install.py: Cursor config files and the Codex plugin commands."""
+    """scripts/install.py: each agent's config files and plugin commands."""
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="agentblind-install-"))
@@ -928,6 +1156,98 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("left alone", p.stdout)
         self.assertEqual((plugin / "plugin.json").read_text(), '{"name": "someone-else"}')
+
+    def fake(self, name) -> Path:
+        """A stand-in for an agent's own command that logs its arguments."""
+        log = self.home / f"{name}.log"
+        exe = self.bin / name
+        exe.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n')
+        exe.chmod(0o755)
+        return log
+
+    def test_copilot_runs_the_plugin_commands(self):
+        p = self.install("copilot")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("https://vscode.dev/redirect?url=vscode%3A%2F%2Fchat-plugin%2Finstall", p.stdout)
+        log = self.fake("copilot")
+        p = self.install("vscode", "copilot")  # vscode is another name for it
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(log.read_text().splitlines(), [
+            "plugin marketplace add shahabzebare/agentblind", "plugin install agentblind@agentblind"])
+
+    def test_opencode_install_and_uninstall(self):
+        self.env.pop("XDG_CONFIG_HOME", None)
+        for _ in range(2):
+            p = self.install("opencode")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        base = self.home / ".config" / "opencode"
+        plugin = (base / "plugins" / "agentblind.js").read_text()
+        target = self.home / ".agentblind" / "app" / "opencode" / "agentblind.js"
+        self.assertIn(f'export {{ default }} from "{target}"', plugin)
+        self.assertTrue(target.is_file())
+        self.assertTrue((base / "skills" / "agentblind" / "SKILL.md").is_file())
+        p = self.install("opencode", "--uninstall")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([f for f in base.rglob("*") if f.is_file()], [])
+
+    def test_gemini_leaves_the_consent_to_the_user(self):
+        log = self.fake("gemini")
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "install.py"), "gemini", "--no-warm"],
+                           capture_output=True, text=True, env=self.env, timeout=120, start_new_session=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        src = self.home / ".agentblind" / "gemini-extension"
+        self.assertIn(f"gemini extensions install {src}", p.stdout)  # no terminal: the user runs it
+        self.assertFalse(log.exists())
+        self.assertNotIn('"--consent"', (ROOT / "scripts" / "install.py").read_text())
+        manifest = json.loads((src / "gemini-extension.json").read_text())
+        self.assertEqual(manifest["name"], "agentblind")
+        self.assertTrue(os.access(manifest["mcpServers"]["agentblind"]["command"], os.X_OK))
+        hooks = json.loads((src / "hooks" / "hooks.json").read_text())["hooks"]
+        self.assertEqual(set(hooks), {"BeforeAgent", "BeforeTool", "AfterTool"})
+        out = subprocess.run(hooks["BeforeAgent"][0]["hooks"][0]["command"], shell=True, input='{"prompt": "hi"}',
+                             capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual((out.returncode, out.stdout), (0, ""))
+
+    def test_devin_install_keeps_other_entries(self):
+        self.env.pop("XDG_CONFIG_HOME", None)
+        base = self.home / ".config" / "devin"
+        base.mkdir(parents=True)
+        other = {"matcher": "exec", "hooks": [{"type": "command", "command": "./a.sh"}]}
+        before = {"theme": "dark", "hooks": {"PreToolUse": [other]}}
+        (base / "config.json").write_text(json.dumps(before))
+        (base / "mcp_config.json").write_text('{"mcpServers": {"other": {"command": "x"}}}')
+        for client in ("devin", "windsurf"):  # the same thing, so also a second run
+            p = self.install(client)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(set(json.loads((base / "mcp_config.json").read_text())["mcpServers"]), {"other", "agentblind"})
+        config = json.loads((base / "config.json").read_text())
+        self.assertEqual(config["theme"], "dark")
+        self.assertEqual(config["hooks"]["PreToolUse"][0], other)
+        self.assertEqual([len(config["hooks"][e]) for e in ("PreToolUse", "PostToolUse", "UserPromptSubmit")], [2, 1, 1])
+        ours = config["hooks"]["PreToolUse"][1]["hooks"][0]
+        self.assertTrue(ours["fail_closed"])
+        out = subprocess.run(ours["command"], shell=True, capture_output=True, text=True, env=self.env, timeout=60,
+                             input='{"tool_name": "exec", "tool_input": {"command": "ls"}}')
+        self.assertEqual((out.returncode, out.stdout), (0, ""))
+        p = self.install("devin", "--uninstall")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads((base / "config.json").read_text()), before)
+        self.assertEqual(json.loads((base / "mcp_config.json").read_text()), {"mcpServers": {"other": {"command": "x"}}})
+
+    def test_server_only_apps(self):
+        files = {"kiro": ".kiro/settings/mcp.json", "cline": ".cline/data/settings/cline_mcp_settings.json",
+                 "junie": ".junie/mcp/mcp.json"}
+        p = self.install(*files, "other")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("with no guards", p.stdout)
+        command = str(self.home / ".agentblind" / "app" / "server" / "run-server")
+        self.assertIn(command, p.stdout)
+        for rel in files.values():
+            entry = json.loads((self.home / rel).read_text())["mcpServers"]["agentblind"]
+            self.assertEqual(entry, {"command": command, "args": ["serve"]})
+        self.assertEqual(self.install(*files, "--uninstall").returncode, 0)
+        for rel in files.values():
+            self.assertEqual(json.loads((self.home / rel).read_text()), {"mcpServers": {}})
 
     def test_install_sh_syntax(self):
         subprocess.run(["sh", "-n", str(ROOT / "install.sh")], check=True)
