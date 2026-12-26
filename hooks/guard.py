@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""AgentBlind hooks for Claude Code, Codex, Cursor and Antigravity (stdlib only, never touches secret values).
+"""AgentBlind hooks for Claude Code and other coding agents (stdlib only, never touches secret values).
 
 Claude Code (hooks/hooks.json):
   guard.py pre     PreToolUse:  block commands/reads that would print secret material
   guard.py post    PostToolUse: redact any stored secret that shows up in tool output
   guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message
+
+GitHub Copilot (CLI, app, and VS Code's Copilot agent) installs the same Claude Code plugin
+and runs the same three hooks, but names the tool result `tool_result` and replaces it with
+`modifiedResult`. is_copilot() spots its events.
 
 Codex (codex/hooks.json): codex-pre, codex-post, codex-prompt. Same checks; Codex has no
 way to rewrite a tool result, so codex-post blocks the result and hands Codex the redacted
@@ -18,6 +22,18 @@ Antigravity (hooks.json at the plugin root): antigravity-pre (PreToolUse), antig
 (PostToolUse, which can replace any tool's result) and antigravity-prompt (PreInvocation:
 Antigravity has no prompt-submit hook, so this checks the latest user message before each
 model call, stops the call, and locks the conversation, because the message stays in it).
+
+Gemini CLI (an extension written by scripts/install.py): gemini-pre (BeforeTool), gemini-post
+(AfterTool: "deny" replaces the result with the reason) and gemini-prompt (BeforeAgent).
+
+Devin CLI and Devin Desktop, formerly Windsurf (~/.config/devin/config.json, written by
+scripts/install.py): devin-pre, devin-post, devin-prompt. Claude Code's events with Devin's
+own tool names; exit code 2 blocks.
+
+OpenCode (opencode/agentblind.js calls these, with a small protocol of our own):
+opencode-pre {"tool", "args", "cwd"} -> {"deny": reason} or {}; opencode-post {"texts"} ->
+{"texts"} with stored secrets hidden, or {}; opencode-prompt {"texts"} -> the same for the
+user's message, with pasted keys stored and replaced by their names.
 """
 
 import json
@@ -67,7 +83,7 @@ PRINTERS = re.compile(r"\b(?:echo|printf|printenv|print|Write-Output|Write-Host|
 
 
 # Who a blocked chat message was not sent to, per client.
-AGENT = {"claude": "Claude", "codex": "Codex", "cursor": "the AI model", "antigravity": "the AI model"}
+AGENT = {"claude": "Claude", "codex": "Codex"}  # default: "the AI model"
 
 MODES = {
     "pre": ("claude", "pre"), "post": ("claude", "post"), "prompt": ("claude", "prompt"),
@@ -76,7 +92,23 @@ MODES = {
     "cursor-post": ("cursor", "post"), "cursor-prompt": ("cursor", "prompt"),
     "antigravity-pre": ("antigravity", "pre"), "antigravity-post": ("antigravity", "post"),
     "antigravity-prompt": ("antigravity", "prompt"),
+    "gemini-pre": ("gemini", "pre"), "gemini-post": ("gemini", "post"), "gemini-prompt": ("gemini", "prompt"),
+    "devin-pre": ("devin", "pre"), "devin-post": ("devin", "post"), "devin-prompt": ("devin", "prompt"),
+    "opencode-pre": ("opencode", "pre"), "opencode-post": ("opencode", "post"),
+    "opencode-prompt": ("opencode", "prompt"),
 }
+
+
+def is_copilot(event: dict) -> bool:
+    """Is this Claude Code hook event really from GitHub Copilot, running the same plugin?
+    A tool result has its own shape there. For the other events, Copilot sets both plugin
+    root variables to the same folder; comparing them keeps a Claude Code session that was
+    started from a Copilot hook, and inherited one of them, from being taken for Copilot."""
+    result = event.get("tool_result")
+    if isinstance(result, dict) and "text_result_for_llm" in result:
+        return True
+    root = os.environ.get("COPILOT_PLUGIN_ROOT")
+    return bool(root) and "tool_response" not in event and root == os.environ.get("CLAUDE_PLUGIN_ROOT")
 
 
 def emit(obj) -> int:
@@ -94,7 +126,13 @@ def deny(reason: str, client: str = "claude") -> int:
     if client == "antigravity":
         # Antigravity parses hook output strictly: only documented keys.
         return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
-    # Codex reads Claude Code's PreToolUse output format.
+    if client == "gemini":
+        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
+    if client == "devin":
+        return devin_block(f"AgentBlind blocked this: {reason} {ALTERNATIVES}")
+    if client == "opencode":
+        return emit({"deny": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
+    # Copilot and Codex read Claude Code's PreToolUse output format.
     return emit({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -104,14 +142,21 @@ def deny(reason: str, client: str = "claude") -> int:
     })
 
 
+def devin_block(reason: str) -> int:
+    """Devin blocks on exit code 2 (reason on stderr) and on a "block" decision: give both."""
+    print(json.dumps({"decision": "block", "reason": reason}))
+    print(reason, file=sys.stderr)
+    return 2
+
+
 def allow(client: str) -> int:
-    """No objection. Claude Code and Codex take no output; Cursor's permission hooks
+    """No objection. Claude Code, Codex, Copilot, Gemini and Devin take no output; Cursor's permission hooks
     need a valid answer (an empty one counts as a failure when failClosed is on).
     Antigravity wants a JSON object; {} leaves the decision to its own permission rules
     (an explicit "allow" could skip them)."""
     if client == "cursor":
         return emit({"permission": "allow"})
-    if client == "antigravity":
+    if client in ("antigravity", "opencode"):
         return emit({})
     return 0
 
@@ -192,13 +237,16 @@ def pre(event: dict, client: str = "claude") -> int:
         tool, ti = "Bash", {"command": event.get("command") or ""}
     elif client == "antigravity":
         tool, ti = antigravity_tool(event)
+    elif client in OTHER_SHELLS:
+        tool, ti = other_tool(event, client)
     else:
         tool, ti = event.get("tool_name", ""), event.get("tool_input") or {}
     cwd = event_cwd(event)
     protected = bk.protected_paths(data)
     if tool in ("Read", "NotebookRead", "Grep", "Glob"):
-        targets = ti.get("paths") or [
-            ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool == "Grep" else "")]
+        targets = ti.get("paths") or [  # "path" is Copilot's name for it, and Grep's
+            ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool != "Glob" else "")]
+        targets = [targets] if isinstance(targets, str) else targets
         for target in targets:
             if target and bk.norm(bk.resolve(target, cwd)) in protected:
                 return deny(f"{target} holds AgentBlind secrets.", client)
@@ -232,6 +280,34 @@ def antigravity_tool(event: dict):
         cmd = args.get("CommandLine") or args.get("command") or ""
         return "Bash", {"command": cmd if isinstance(cmd, str) else ""}
     paths = [args[k] for k in AG_PATH_ARGS if isinstance(args.get(k), str) and args[k]]
+    return ("Read", {"paths": paths}) if paths else (name, {})
+
+
+# Shell tools of the clients whose events other_tool() maps, and the arguments that hold a
+# file path in any of their tools.
+OTHER_SHELLS = {"gemini": {"run_shell_command"}, "devin": {"exec", "bash", "shell"},
+                "opencode": {"bash", "shell"}}
+OTHER_PATH_ARGS = ("file_path", "filePath", "path", "notebook_path", "absolute_path")
+# These write a file and answer with a status, or list names: nothing to protect.
+OTHER_SAFE_TOOLS = {"write", "write_file", "glob", "list", "list_directory", "ls"}
+
+
+def other_tool(event: dict, client: str):
+    """Map a Gemini CLI, Devin or OpenCode tool call onto ("Bash", {"command"}) or
+    ("Read", {"paths"}), the shapes pre() checks."""
+    name = str(event.get("tool_name") or event.get("tool") or "")
+    args = event.get("tool_input") or event.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+    if name in OTHER_SHELLS[client]:
+        cmd = args.get("command") or args.get("cmd") or ""
+        return "Bash", {"command": cmd if isinstance(cmd, str) else " ".join(map(str, cmd))}
+    if name in OTHER_SAFE_TOOLS or name.startswith(("mcp_", "agentblind")):
+        return name, {}
+    paths = [args[k] for k in OTHER_PATH_ARGS if isinstance(args.get(k), str) and args[k]]
+    many = args.get("include") or args.get("paths")  # Gemini's read_many_files
+    if isinstance(many, list):
+        paths += [p for p in many if isinstance(p, str)]
     return ("Read", {"paths": paths}) if paths else (name, {})
 
 
@@ -358,12 +434,21 @@ def post(event: dict, client: str = "claude") -> int:
         return cursor_post(event)
     if client == "antigravity":
         return antigravity_post(event)
+    if client == "opencode":
+        return opencode_post(event)
     if own_tool(event.get("tool_name", "")):
         return 0
     data = bk.load_index()
     if not data["secrets"]:
         return 0
-    resp = event.get("tool_response", event.get("tool_output"))
+    if client == "copilot":
+        resp = (event.get("tool_result") or {}).get("text_result_for_llm")
+    elif client == "gemini":
+        # llmContent is what the model sees; returnDisplay is for the user's screen.
+        resp = event.get("tool_response")
+        resp = resp.get("llmContent") if isinstance(resp, dict) and "llmContent" in resp else resp
+    else:
+        resp = event.get("tool_response", event.get("tool_output"))
     if resp is None:
         return 0
     new, notes = redact_response(resp, data)
@@ -375,6 +460,11 @@ def post(event: dict, client: str = "claude") -> int:
         return 0
     context = ("AgentBlind " + "; ".join(notes)
                + ". The real value is still in place; do not try to recover it.")
+    if client == "copilot":
+        return emit({"modifiedResult": copilot_result(event, new), "additionalContext": context})
+    if client == "gemini":
+        # A denied AfterTool replaces the result with the reason.
+        return emit({"decision": "deny", "reason": f"[{context}]\n{gemini_text(new)}"})
     if client == "codex":
         # Codex can't rewrite a result, but a blocked PostToolUse replaces it with the
         # reason. So the reason is the redacted output.
@@ -390,6 +480,34 @@ def post(event: dict, client: str = "claude") -> int:
             "additionalContext": context,
         }
     })
+
+
+def copilot_result(event: dict, text: str) -> dict:
+    kind = (event.get("tool_result") or {}).get("result_type")
+    return {"resultType": kind if isinstance(kind, str) else "success", "textResultForLlm": text}
+
+
+def gemini_text(content) -> str:
+    """Gemini's llmContent is a string, a part ({"text": ...}) or a list of them."""
+    parts = content if isinstance(content, list) else [content]
+    return "\n".join(p["text"] if isinstance(p, dict) and isinstance(p.get("text"), str) else as_text(p)
+                     for p in parts)
+
+
+def texts_of(event: dict) -> list:
+    texts = event.get("texts")
+    if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+        raise ValueError("texts is not a list of strings")
+    return texts
+
+
+def opencode_post(event: dict) -> int:
+    texts = texts_of(event)
+    data = bk.load_index()
+    if not data["secrets"]:
+        return emit({})
+    new, notes = redact_response(texts, data)
+    return emit({"texts": new} if notes else {})
 
 
 def cursor_post(event: dict) -> int:
@@ -506,6 +624,8 @@ def store_via_cli(name: str, value: str, deadline: float):
 
 
 def prompt(event: dict, client: str = "claude") -> int:
+    if client == "opencode":
+        return opencode_prompt(event)
     if off("AGENTBLIND_PROMPT_GUARD"):
         return pass_prompt(client)
     if client == "antigravity":
@@ -533,7 +653,7 @@ def prompt(event: dict, client: str = "claude") -> int:
 def pass_prompt(client: str) -> int:
     if client == "cursor":
         return emit({"continue": True})
-    if client == "antigravity":
+    if client in ("antigravity", "opencode"):
         return emit({})
     return 0
 
@@ -543,6 +663,12 @@ def stop_prompt(text: str, client: str) -> int:
         return emit({"continue": False, "user_message": text})
     if client == "codex":
         return emit({"decision": "block", "reason": text})
+    if client == "gemini":  # "deny" also drops the message from the conversation
+        return emit({"decision": "deny", "reason": text})
+    if client == "devin":
+        return devin_block(text)
+    if client == "opencode":
+        return emit({"block": text})
     if client == "antigravity":
         # PreInvocation: show the user an error the model never sees, and stop before the
         # model call.
@@ -580,6 +706,37 @@ def store_found(found: list, data: dict):
         if name not in saved and all(f != name for f, _ in failed):
             saved.append(name)
     return saved, failed
+
+
+def opencode_prompt(event: dict) -> int:
+    """OpenCode lets a plugin edit the user's message before it is saved or sent. So instead
+    of blocking it, put names where the keys were."""
+    texts = texts_of(event)
+    new = list(texts)
+    data = bk.load_index()
+    if not off("AGENTBLIND_PROMPT_GUARD"):
+        for i, text in enumerate(texts):
+            found = find_secrets(text)
+            if not found:
+                continue
+            try:
+                saved, failed = store_found(found, data)
+            except Exception as exc:
+                saved, failed = [], [(name, exc.__class__.__name__) for name, _ in dict(found).items()]
+            for _, value in found:
+                new[i] = new[i].replace(value.strip().rstrip(".,;:!?)"), "[key hidden by AgentBlind]")
+            lines = ["[AgentBlind took a key out of this message before it was sent."]
+            if saved:
+                lines.append("It is saved in the user's keychain as " + ", ".join(saved)
+                             + ". Use it by that name with the AgentBlind tools.")
+            for name, err in failed:
+                lines.append(f"It could not save {name} ({err}): the user can store it in a "
+                             f'terminal with: uv run --script "{SERVER}" set {name}')
+            new[i] += "\n\n" + " ".join(lines) + "]"
+        data = bk.load_index()
+    if data["secrets"]:  # a stored secret that doesn't look like a key
+        new, _ = redact_response(new, data)
+    return emit({"texts": new} if new != texts else {})
 
 
 # Antigravity conversations that hold a pasted secret: {conversation id: [names]}. Ids and
@@ -634,7 +791,7 @@ def lock_conversation(event: dict, names: list) -> None:
 
 def block_prompt(saved: list, failed: list, client: str = "claude") -> int:
     lines = ["AgentBlind stopped this message because it contains a secret, so it was NOT sent "
-             f"to {AGENT[client]}."]
+             f"to {AGENT.get(client, 'the AI model')}."]
     if client == "antigravity":
         lines = ["AgentBlind stopped this message before the model call because it contains a "
                  "secret, so it was NOT sent to the AI model. It is still in this conversation, "
@@ -668,6 +825,8 @@ def main() -> int:
             raise ValueError("hook input is not an object")
     except Exception as exc:
         return guard_failed(mode, {}, f"unreadable input, {exc.__class__.__name__}")
+    if client == "claude" and is_copilot(event):
+        client = "copilot"
     try:
         if kind == "pre":
             return pre(event, client)
@@ -685,6 +844,8 @@ def main() -> int:
 def guard_failed(mode: str, event: dict, err: str) -> int:
     print(f"agentblind hook ({mode}) error: {err}", file=sys.stderr)
     client, kind = MODES.get(mode, ("claude", ""))
+    if client == "claude" and is_copilot(event):
+        client = "copilot"
     if kind in ("pre", "read"):
         return deny(GUARD_FAILED.format(err=err, var="AGENTBLIND_PRE_GUARD"), client)
     if kind == "prompt":
@@ -707,6 +868,14 @@ def post_failed(event: dict, err: str, client: str = "claude") -> int:
         return emit({"updated_mcp_tool_output": {"output": note}, "additional_context": context})
     if client == "antigravity":
         return emit({"overwriteResult": note})
+    if client == "copilot":
+        return emit({"modifiedResult": copilot_result(event, note), "additionalContext": context})
+    if client == "gemini":
+        return emit({"decision": "deny", "reason": note})
+    if client == "opencode":  # the plugin stops the tool result or model request
+        return emit({"block": f"AgentBlind could not check this for secrets ({err}), so it stopped it to "
+                              "be safe. Try again; if it keeps happening, report it, or remove "
+                              "agentblind.js from OpenCode's plugins folder."})
     resp = event.get("tool_response")
 
     def hide(x):
