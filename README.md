@@ -10,6 +10,11 @@
   <img alt="MCP server" src="https://img.shields.io/badge/MCP-server-8B7CFF">
   <img alt="Claude Code, GitHub Copilot, Codex, Cursor, OpenCode, Antigravity, Claude Desktop" src="https://img.shields.io/badge/works%20with-Claude%20Code%20%C2%B7%20Copilot%20%C2%B7%20Codex%20%C2%B7%20Cursor%20%C2%B7%20OpenCode%20%C2%B7%20Antigravity%20%C2%B7%20Claude%20Desktop-3EE6D1">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+  <a href="https://pypi.org/project/agentblind/"><img alt="PyPI" src="https://img.shields.io/pypi/v/agentblind"></a>
+</p>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/shahabzebare/agentblind"><img width="380" height="200" src="https://glama.ai/mcp/servers/shahabzebare/agentblind/badge" alt="AgentBlind MCP server on Glama"></a>
 </p>
 
 <p align="center">

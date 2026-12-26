@@ -1,8 +1,8 @@
 # Publishing AgentBlind
 
 Where AgentBlind is listed, what updates by itself, and the steps that need the maintainer's
-own accounts. Store processes were checked on 2026-12-19; they change, so check the linked
-docs if a step doesn't match.
+own accounts. Store processes were checked on 2026-12-19 and again on 2026-12-26; they
+change, so check the linked docs if a step doesn't match.
 
 ## Where it's listed
 
@@ -12,10 +12,10 @@ docs if a step doesn't match.
 | GitHub release asset (Claude Desktop) | `agentblind.mcpb` | `release.yml`, on each published release |
 | [PyPI](https://pypi.org/project/agentblind/) | `agentblind` | `release.yml` (trusted publishing) |
 | [Official MCP Registry](https://registry.modelcontextprotocol.io/) | `io.github.shahabzebare/agentblind` | `release.yml` (GitHub OIDC) |
-| [Anthropic's plugin directory](https://claude.ai/directory) (Claude Code, Cowork, chat) | `agentblind` | Tracks `main` once submitted; the push webhook triggers a scan |
-| [Smithery](https://smithery.ai/) | `shahabzebare/agentblind` | Manual: upload the new `.mcpb` |
-| [Glama](https://glama.ai/mcp/servers) | from the GitHub repo | Reads the repo |
-| [mcp.so](https://mcp.so/) | from the GitHub repo | Reads the repo |
+| [Anthropic's plugin directory](https://claude.ai/directory) (Claude Code, Cowork, chat) | `agentblind` | Not listed: needs a Verified organization (below) |
+| [Glama](https://glama.ai/mcp/servers/shahabzebare/agentblind) | `shahabzebare/agentblind` | Listed; reads the repo. Not yet claimed |
+| Smithery | | Not available: Smithery's accounts, API keys and CLI stopped working on Oct 31 |
+| mcp.so | | Not listed: submissions are paid ($69 or $99) as of 2026-12-26 |
 | Awesome lists | links to the repo | Nothing to update |
 
 Anthropic's directory no longer takes desktop extensions (`.mcpb`): a local MCP server is
@@ -30,7 +30,6 @@ listed by submitting the plugin bundle, which is what the directory steps below 
 3. On GitHub, **Releases > Draft a new release**, create tag `vX.Y.Z` on `main`, and
    **Publish release**. `release.yml` then attaches `agentblind.mcpb`, publishes to PyPI and
    updates the MCP Registry. Watch it under **Actions**.
-4. Smithery: publish the new `.mcpb` (below).
 
 `release.yml` can be re-run by hand (**Actions > Release > Run workflow**, with the tag):
 files already on PyPI and an identical registry entry are skipped.
@@ -62,54 +61,41 @@ To publish by hand instead: `mcp-publisher login github`, then `mcp-publisher pu
 
 ### Anthropic's plugin directory
 
-Needs a Pro, Max, Team or Enterprise plan and your GitHub account connected on claude.ai.
-Docs: [Submit your plugin](https://claude.com/docs/plugins/submit),
-[pre-submission checklist](https://claude.com/docs/plugins/pre-submission-checklist).
+Blocked for now. On 2026-12-26 the portal's **Validate** on `main` reported 8 blocking
+findings. The main one: plugins with local MCP servers, command hooks or script files are
+accepted only from **Verified** organizations, and AgentBlind needs all three. To ask for
+that, open the [developer portal](https://claude.ai/directory/manage) > **Help and
+appeals** > **Request verified** (needs a paid plan and a domain you can prove; an
+Anthropic reviewer decides). Once verified, validate again and follow
+[Submit your plugin](https://claude.com/docs/plugins/submit). Suggested answers for the
+form's data-handling step:
 
-1. Open the [developer portal](https://claude.ai/directory/manage), **Submit new >
-   Plugin bundle**.
-2. Source: repository `shahabzebare/agentblind`, plugin path empty, branch empty (`main`).
-   **Validate**, and fix anything marked **Blocking**. Expect reviewer holds: the server and
-   hooks start through shell scripts that run `uv`, which the validator can't follow.
-3. Listing details come from `plugin.json`, `.claude-plugin/icon.png` and the README.
-4. Data handling (suggested answers):
-   - *Reads or stores personal data?* It stores secrets the user gives it (API keys,
-     tokens, passwords) in the OS keychain on the user's machine, and their names, dates
-     and the paths of files that use them in `~/.agentblind/index.json`. Nothing is sent to
-     the developer or any AgentBlind server; there is none.
-   - *Sends data to services other than declared connectors?* No. uv downloads Python
-     packages from PyPI (and a Python build from GitHub if needed). `run_with_secrets` runs
-     the command the agent gives it, which the user approves.
-   - *How long is data kept?* On the user's machine until they delete it
-     (`agentblind delete` or the `delete_secret` tool). The developer keeps nothing.
-   - *Intended for people under 18?* No, it's a developer tool.
-5. Compliance: check the contact email, tick the four acknowledgements.
-6. Review and submit: keep **GitHub push webhook**, then **Set up push updates** on the
-   next page (needs admin on the repo).
+- *Reads or stores personal data?* It stores secrets the user gives it (API keys, tokens,
+  passwords) in the OS keychain on the user's machine, and their names, dates and the paths
+  of files that use them in `~/.agentblind/index.json`. Nothing is sent to the developer or
+  any AgentBlind server; there is none.
+- *Sends data to services other than declared connectors?* No. uv downloads Python packages
+  from PyPI (and a Python build from GitHub if needed). `run_with_secrets` runs the command
+  the agent gives it, which the user approves.
+- *How long is data kept?* On the user's machine until they delete it (`agentblind delete`
+  or the `delete_secret` tool). The developer keeps nothing.
+- *Intended for people under 18?* No, it's a developer tool.
 
-### Smithery
-
-Smithery lists local servers from an uploaded `.mcpb`
-([docs](https://smithery.ai/docs/build/publish)). Sign in at smithery.ai with GitHub, then
-download `agentblind.mcpb` from the latest release and run:
-
-```bash
-npx -y @smithery/cli@latest login
-npx -y @smithery/cli@latest mcp publish ./agentblind.mcpb -n shahabzebare/agentblind
-```
-
-(`npx -y @smithery/cli@latest --help` lists the commands if they've changed.)
+The fake keys in `tests/` are built from pieces so the directory's secret scan doesn't
+flag them.
 
 ### Glama
 
-Open [glama.ai/mcp/servers](https://glama.ai/mcp/servers), sign in with GitHub, **Add
-Server**, and give `https://github.com/shahabzebare/agentblind`. Then use **Claim** on the
-listing: `glama.json` in the repo names `shahabzebare` as the maintainer.
+Glama already lists AgentBlind at
+[glama.ai/mcp/servers/shahabzebare/agentblind](https://glama.ai/mcp/servers/shahabzebare/agentblind).
+To manage the listing, sign in to Glama with GitHub and press **Claim**: `glama.json` in
+the repo names `shahabzebare` as the maintainer. The README shows Glama's badge, which
+awesome-mcp-servers asks for.
 
-### mcp.so
+### Smithery and mcp.so
 
-Open [mcp.so/submit](https://mcp.so/submit), enter `https://github.com/shahabzebare/agentblind`,
-check the name, description and tools it reads, and submit. Listings go live after review.
+Skipped: Smithery's accounts and CLI stopped working on Oct 31, and mcp.so now charges for
+listings.
 
 ### Awesome lists
 
@@ -120,8 +106,9 @@ check the name, description and tools it reads, and submit. Listings go live aft
   - [shahabzebare/agentblind](https://github.com/shahabzebare/agentblind) 🐍 🏠 🍎 🪟 🐧 - Keeps secrets out of AI agent context: agents use secret names, the values stay in the OS keychain and are written to .env files, configs and commands for them. Hooks redact leaks in Claude Code, Codex, Cursor and Antigravity.
   ```
 
-  PR title: `Add AgentBlind (secrets for agents without exposing values)`. Check the list's
-  CONTRIBUTING.md for the current emoji legend and any Glama requirement first.
+  PR title: `Add AgentBlind (secrets for agents without exposing values)`. The list asks
+  for a Glama link or badge in the server's README, which this README has. Check its
+  CONTRIBUTING.md for the current emoji legend first.
 - [awesome-claude-code](https://github.com/hesreallyhim/awesome-claude-code): use the
   **Recommend a new resource** issue form on GitHub's website (the list doesn't take PRs).
   Category: *Hooks* (or *Tooling*). Description: the short description below.
