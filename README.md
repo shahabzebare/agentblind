@@ -415,7 +415,7 @@ Just ask for the task. The agent handles the rest:
 
 | Part | What it does |
 | --- | --- |
-| 🧰 **MCP server** (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. |
+| 🧰 **MCP server** (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. Each tool tells the agent whether it only reads or can change things (MCP tool hints), which some agents use to decide when to ask you first: only `list_secrets` and `view_masked` are marked read-only. |
 | 💬 **Prompt guard** (hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
 | 🚫 **Read guard** (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
 | 🕶️ **Output redaction** (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see the security model). |

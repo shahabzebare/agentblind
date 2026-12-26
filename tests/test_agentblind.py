@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -225,6 +226,205 @@ class TestListSecrets(Base):
         text = (ROOT / "commands" / "list.md").read_text(encoding="utf-8")
         self.assertIn("allowed-tools: mcp__plugin_agentblind_agentblind__list_secrets\n", text)
         self.assertIn("list_secrets", text)
+
+
+# Stand-ins for the desktop programs the server runs. They keep the clipboard in a file and
+# answer the hidden dialog, so the clipboard, paste and dialog tools run without a display.
+FAKE_DESKTOP = {
+    "xclip": 'case "$*" in *-o*) cat "$FAKE/clipboard" ;; *) cat > "$FAKE/clipboard" ;; esac',
+    "pbcopy": 'cat > "$FAKE/clipboard"',
+    "pbpaste": 'cat "$FAKE/clipboard"',
+    "zenity": 'printf "%s\\n" "$@" > "$FAKE/dialog"; cat "$FAKE/answer"',
+    "xdotool": 'printf "%s\\n" "$@" > "$FAKE/keys"; cp "$FAKE/clipboard" "$FAKE/pasted"',
+    # macOS: one program shows the dialog and sends the keystroke, told apart by the script.
+    "osascript": '''script=$(cat)
+case "$script" in
+  *"display dialog"*) printf "%s" "$script" > "$FAKE/dialog"; cat "$FAKE/answer" ;;
+  *) printf "%s" "$script" > "$FAKE/keys"; cp "$FAKE/clipboard" "$FAKE/pasted" ;;
+esac''',
+}
+# tool: (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+TOOL_HINTS = {
+    "list_secrets": (True, False, True, False),
+    "request_secret": (False, True, False, False),
+    "write_env": (False, True, True, False),
+    "inject_template": (False, True, True, False),
+    "run_with_secrets": (False, True, False, True),
+    "view_masked": (True, False, True, False),
+    "copy_secret": (False, True, False, False),
+    "paste_secret": (False, True, False, True),
+    "delete_secret": (False, True, True, False),
+}
+
+
+@unittest.skipUnless(shutil.which("uv") and sys.platform in ("linux", "darwin"), "needs uv on Linux or macOS")
+class TestMcpTools(Base):
+    """Every tool, called the way an agent calls it: over stdio, on a running server.
+    No reply may hold a stored value, and the tools' hints must match what they do."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = Path(tempfile.mkdtemp(prefix="agentblind-desktop-"))
+        for name, body in FAKE_DESKTOP.items():
+            (cls.fake / name).write_text(f"#!/bin/sh\n{body}\n")
+            (cls.fake / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_PROJECT_DIR", "WAYLAND_DISPLAY")}
+        env.update(FAKE=str(cls.fake), DISPLAY=":99", AGENTBLIND_SCREEN_GUARD="off",
+                   PATH=f"{cls.fake}{os.pathsep}{env['PATH']}")
+        cls.log = open(cls.fake / "stderr", "w+")
+        cls.proc = subprocess.Popen(
+            [shutil.which("uv"), "run", "--quiet", "--script", str(ROOT / "server" / "agentblind.py"),
+             "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=cls.log, text=True,
+            encoding="utf-8", env=env)
+        cls.ids = 0
+        cls.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                               "clientInfo": {"name": "agentblind-tests", "version": "0"}})
+        cls.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.kill()
+        cls.proc.communicate()
+        cls.log.close()
+        shutil.rmtree(cls.fake, ignore_errors=True)
+
+    @classmethod
+    def send(cls, msg: dict) -> None:
+        cls.proc.stdin.write(json.dumps(msg) + "\n")
+        cls.proc.stdin.flush()
+
+    @classmethod
+    def rpc(cls, method: str, params: dict) -> tuple:
+        """Returns (result, the raw line it came in)."""
+        cls.ids += 1
+        watchdog = threading.Timer(300, cls.proc.kill)  # a hung server must not hang the suite
+        watchdog.start()
+        try:
+            cls.send({"jsonrpc": "2.0", "id": cls.ids, "method": method, "params": params})
+            for line in cls.proc.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == cls.ids:
+                    return reply["result"], line
+        finally:
+            watchdog.cancel()
+        raise AssertionError(f"the server stopped during {method}")
+
+    def setUp(self):
+        super().setUp()
+        for name, text in (("clipboard", "what the user had copied"), ("answer", "")):
+            (self.fake / name).write_text(text)
+        for name in ("dialog", "keys", "pasted"):
+            (self.fake / name).unlink(missing_ok=True)
+
+    def tearDown(self):
+        self.log.flush()
+        self.assertNoValues((self.fake / "stderr").read_text())
+
+    def call(self, tool: str, error: bool = False, **args) -> str:
+        result, raw = self.rpc("tools/call", {"name": tool, "arguments": args})
+        text = "\n".join(c["text"] for c in result["content"])
+        self.assertNoValues(raw)
+        self.assertNoValues(text)
+        self.assertEqual(bool(result.get("isError")), error, text)
+        return text
+
+    def stored(self) -> dict:
+        return json.loads(bk.vault_path().read_text())
+
+    def files(self) -> dict:
+        return {str(p): p.read_bytes() for d in (HOME, self.dir) for p in Path(d).rglob("*")
+                if p.is_file()}
+
+    def test_every_tool_states_its_hints(self):
+        listed, _ = self.rpc("tools/list", {})
+        keys = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+        self.assertEqual({t["name"]: tuple(t["annotations"].get(k) for k in keys)
+                          for t in listed["tools"]}, TOOL_HINTS)
+
+    def test_read_only_tools_change_nothing(self):
+        env = self.dir / ".env"
+        self.call("write_env", file=str(env), mapping={"API_KEY": "LONG_KEY"})
+        before = self.files()
+        self.assertIn("LONG_KEY", self.call("list_secrets"))
+        self.assertNotIn("WEIRD_PW", self.call("list_secrets", filter="long"))
+        self.assertIn("API_KEY=[REDACTED:agentblind:LONG_KEY]", self.call("view_masked", path=str(env)))
+        self.assertEqual(self.files(), before)
+
+    def test_view_masked_hides_keys_agentblind_does_not_know(self):
+        f = self.dir / "other.env"
+        other = LONG[::-1]
+        f.write_text(f"SOME_TOKEN={other}\nAPP_ENV=local\n")
+        shown = self.call("view_masked", path=str(f))
+        self.assertNotIn(other, shown)
+        self.assertIn("APP_ENV=local", shown)
+        self.call("view_masked", error=True, path=str(self.dir / "missing"))
+
+    def test_request_secret(self):
+        value = "typed-by-" + "the-user-1234"
+        (self.fake / "answer").write_text(value + "\n")
+        _, raw = self.rpc("tools/call", {"name": "request_secret", "arguments": {
+            "name": "NEW_KEY", "description": "for the tests"}})
+        self.assertNotIn(value, raw)
+        self.assertEqual(self.stored()["NEW_KEY"], value)
+        dialog = (self.fake / "dialog").read_text()
+        self.assertIn("NEW_KEY", dialog)
+        self.assertIn("for the tests", dialog)
+
+    def test_request_secret_replaces_only_with_overwrite(self):
+        (self.fake / "answer").write_text("another-" + "value-5678\n")
+        self.assertIn("already stored", self.call("request_secret", name="LONG_KEY"))
+        self.assertFalse((self.fake / "dialog").exists())
+        self.assertEqual(self.stored()["LONG_KEY"], LONG)
+        self.call("request_secret", name="LONG_KEY", overwrite=True)
+        self.assertNotEqual(self.stored()["LONG_KEY"], LONG)
+
+    def test_request_secret_stores_nothing_when_empty(self):
+        self.assertIn("not stored", self.call("request_secret", name="NEW_KEY"))
+        self.assertNotIn("NEW_KEY", self.stored())
+
+    def test_write_env_replaces_a_line_and_can_repeat(self):
+        env = self.dir / ".env"
+        env.write_text("# mine\nAPI_KEY=old\nAPP_ENV=local\n")
+        for _ in range(2):
+            self.call("write_env", file=str(env), mapping={"API_KEY": "LONG_KEY"}, plain={"PORT": "80"})
+            self.assertEqual(env.read_text(), f"# mine\nAPI_KEY={LONG}\nAPP_ENV=local\nPORT=80\n")
+        self.call("write_env", error=True, file=str(env), mapping={"API_KEY": "NOT_STORED"})
+
+    def test_inject_template_replaces_the_output_and_can_repeat(self):
+        template, out = self.dir / "c.json.agentblind", self.dir / "c.json"
+        template.write_text('{"key": "{{agentblind:WEIRD_PW}}"}')
+        out.write_text("old")
+        for _ in range(2):
+            self.call("inject_template", template_path=str(template), escape="json")
+            self.assertEqual(json.loads(out.read_text()), {"key": WEIRD})
+        self.assertIn("{{agentblind:WEIRD_PW}}", template.read_text())
+        self.call("inject_template", error=True, template_path=str(out))
+
+    def test_run_with_secrets(self):
+        out = self.call("run_with_secrets", command='echo "got $K"; cat; echo "$K" >&2; exit 3',
+                        env={"K": "LONG_KEY"}, stdin_secret="WEIRD_PW", cwd=str(self.dir))
+        self.assertIn("exit code: 3", out)
+        self.assertIn("got [REDACTED:agentblind:LONG_KEY]", out)
+        self.assertIn("[REDACTED:agentblind:WEIRD_PW]", out)
+
+    def test_copy_secret_replaces_the_clipboard(self):
+        self.assertIn("cleared in 600s", self.call("copy_secret", name="LONG_KEY", clear_after_seconds=9999))
+        self.assertEqual((self.fake / "clipboard").read_text(), LONG)
+        self.call("copy_secret", error=True, name="NOT_STORED")
+
+    def test_paste_secret_restores_the_clipboard(self):
+        self.assertIn("pressed Enter", self.call("paste_secret", name="LONG_KEY", press_enter=True))
+        self.assertEqual((self.fake / "pasted").read_text(), LONG)
+        self.assertRegex((self.fake / "keys").read_text(), r"Return|key code 36")
+        self.assertEqual((self.fake / "clipboard").read_text(), "what the user had copied")
+
+    def test_delete_secret_and_again(self):
+        self.assertIn("Deleted LONG_KEY", self.call("delete_secret", name="LONG_KEY"))
+        self.assertEqual(sorted(self.stored()), ["SHORT_PW", "WEIRD_PW"])
+        before = self.files()
+        self.assertIn("No secret named LONG_KEY", self.call("delete_secret", name="LONG_KEY"))
+        self.assertEqual(self.files(), before)
 
 
 class TestNoInPlaceInject(Base):
@@ -579,7 +779,7 @@ class TestDesktopExtension(unittest.TestCase):
     def test_manifest_lists_every_server_tool(self):
         import re
         src = (ROOT / "server" / "agentblind.py").read_text(encoding="utf-8")
-        server_tools = re.findall(r"@mcp\.tool\(\)\s+(?:async\s+)?def\s+(\w+)", src)
+        server_tools = re.findall(r"@mcp\.tool\([^@]*?\)\n\s+(?:async\s+)?def\s+(\w+)", src)
         self.assertEqual(len(server_tools), 9)
         self.assertEqual(sorted(t["name"] for t in self.manifest["tools"]), sorted(server_tools))
 
@@ -604,7 +804,7 @@ class TestDesktopExtension(unittest.TestCase):
 
     def test_pyproject_matches_inline_metadata(self):
         text = build_mcpb.pyproject(self.manifest)
-        for dep in ('"mcp>=1.2.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
+        for dep in ('"mcp>=1.7.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
             self.assertIn(dep, text)
         try:
             import tomllib
@@ -637,7 +837,7 @@ class TestPyPIAndRegistry(unittest.TestCase):
 
     def test_generated_pyproject(self):
         text = build_pypi.pyproject_text()
-        for dep in ('"mcp>=1.2.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
+        for dep in ('"mcp>=1.7.0,<2"', '"keyring>=24"', '"pyperclip>=1.8"'):
             self.assertIn(dep, text)
         self.assertIn('agentblind = "agentblind:main"', text)
         self.assertTrue(callable(srv.main))

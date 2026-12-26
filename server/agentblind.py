@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "mcp>=1.2.0,<2",
+#   "mcp>=1.7.0,<2",
 #   "keyring>=24",
 #   "pyperclip>=1.8",
 # ]
@@ -840,20 +840,25 @@ without ever seeing their values. Refer to secrets by NAME only.
 def serve() -> None:
     import anyio
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
 
     mcp = FastMCP("agentblind", instructions=INSTRUCTIONS, log_level="WARNING")
 
     async def threaded(fn, *args):
         return await anyio.to_thread.run_sync(lambda: fn(*args))
 
-    @mcp.tool()
+    # Clients may use these hints to decide when to ask the user, so each one states the most
+    # a tool can do, not what it usually does. The reasons are in docs/DESIGN.md ("Tool hints").
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     def list_secrets(filter: str = "") -> str:
         """List stored secrets: name, description, when each was created, updated and last
         used, and which files (and variables) hold it. Never returns values. `filter` keeps
         only secrets whose name or description contains it (case-insensitive)."""
         return op_list(filter)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     async def request_secret(name: str, description: str = "", overwrite: bool = False) -> str:
         """Ask the user for a secret through a hidden-input dialog on their screen and store it
         in the OS keychain. You never see the value. Use UPPER_SNAKE_CASE names such as
@@ -861,7 +866,8 @@ def serve() -> None:
         to look for the AgentBlind dialog. Waits up to 5 minutes."""
         return await threaded(op_request, name, description, overwrite)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
     def write_env(file: str, mapping: dict[str, str], create: bool = True,
                   plain: Optional[dict[str, str]] = None) -> str:
         """Set variables in a dotenv file (.env, .env.local, ...) from stored secrets.
@@ -871,7 +877,8 @@ def serve() -> None:
         in place, others appended. Let this tool create the file. Prefer an absolute path."""
         return op_write_env(file, mapping, create, plain)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
     def inject_template(template_path: str, output_path: str = "", escape: str = "none") -> str:
         """Fill {{agentblind:NAME}} placeholders from a template into a separate output file.
         Write the template yourself (any format: JSON, YAML, TOML, PHP...) as e.g.
@@ -881,7 +888,8 @@ def serve() -> None:
         for JSON strings."""
         return op_inject(template_path, output_path, escape)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True))
     async def run_with_secrets(command: str, env: Optional[dict[str, str]] = None,
                                stdin_secret: str = "", stdin_newline: bool = False,
                                cwd: str = "", timeout_seconds: int = 120) -> str:
@@ -892,26 +900,30 @@ def serve() -> None:
         are redacted from the output. Not interactive: stdin is closed unless stdin_secret is set."""
         return await threaded(op_run, command, env, stdin_secret, stdin_newline, cwd, timeout_seconds)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     def view_masked(path: str) -> str:
         """Show a file with all stored secrets and credential-looking values masked. Use this
         instead of Read/cat for .env and config files."""
         return op_view_masked(path)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     def copy_secret(name: str, clear_after_seconds: int = 30) -> str:
         """Put a secret on the user's clipboard so they can paste it themselves. It is cleared
         automatically. Never read the clipboard afterwards."""
         return op_copy(name, clear_after_seconds)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True))
     async def paste_secret(name: str, press_enter: bool = False) -> str:
         """For computer use: paste a secret into the field that currently has keyboard focus
         (clipboard + Cmd/Ctrl+V, then restores the clipboard). Click the target field first and
         call this right away. Prefer password-masked fields."""
         return await threaded(op_paste, name, press_enter)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
     def delete_secret(name: str) -> str:
         """Delete a stored secret. Only when the user explicitly asks."""
         return op_delete(name)
