@@ -116,9 +116,12 @@ listings.
 ## Icon
 
 Use `docs/assets/logo-512.png` (512 x 512 PNG) wherever a store asks for a logo. The packages
-and the MCP Registry entry carry it already. cursor.directory shows the GitHub profile picture
-until a logo is uploaded on the listing's
-[edit page](https://grok-build.directory/plugins/agentblind/edit) (images up to 1 MB).
+and the MCP Registry entry carry it already. Two listings don't read it from the repo and
+hold their own copy, uploaded on 2026-12-27, so upload it again there if the logo changes:
+
+- cursor.directory: **Logo** on the listing's
+  [edit page](https://grok-build.directory/plugins/agentblind/edit) (images up to 1 MB).
+- Glama: **Admin > Listing > Thumbnail** on the server's page.
 
 ## Listing copy
 
