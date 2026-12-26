@@ -7,7 +7,8 @@ and its developer receives none of your data.
 
 ## What it stores, and where
 
-Everything below stays on your computer.
+Everything below stays on your computer. If you set `AGENTBLIND_HOME`, that folder is used
+instead of `~/.agentblind`.
 
 | Data | Where |
 | --- | --- |
@@ -44,12 +45,12 @@ guarantee: see the [security model](README.md#security-model-read-this).
 
 ## Keeping and deleting your data
 
-Your data stays until you delete it. Uninstalling AgentBlind leaves your stored secrets in place.
+Your data stays until you delete it, except the Antigravity entries above. Uninstalling AgentBlind leaves your stored secrets in place.
 To remove everything:
 
 1. Delete each secret: ask your agent to, or run `agentblind delete NAME`. This removes it from
-   the keychain. `agentblind list` shows the names and the files that hold them.
-2. Delete the `~/.agentblind` folder.
+   the keychain, or from `vault.json` if that is where it is stored. `agentblind list` shows the names and the files that hold them.
+2. Delete the `~/.agentblind` folder, or the folder `AGENTBLIND_HOME` names if you set it.
 3. Files AgentBlind wrote, such as `.env`, still hold the values. Delete those yourself if you no
    longer need them.
 
