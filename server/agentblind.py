@@ -305,7 +305,10 @@ def _ask_linux(msg: str) -> Optional[str]:
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise DialogUnavailable("no graphical display")
     if shutil.which("zenity"):
-        cmd = ["zenity", "--entry", "--hide-text", "--title=AgentBlind", f"--text={msg}",
+        # zenity reads "_" in --text as a mnemonic marker and hides it (STRIPE_KEY shows
+        # as STRIPEKEY), so double it to show a literal underscore.
+        text = msg.replace("_", "__")
+        cmd = ["zenity", "--entry", "--hide-text", "--title=AgentBlind", f"--text={text}",
                f"--timeout={DIALOG_TIMEOUT}"]
     elif shutil.which("kdialog"):
         cmd = ["kdialog", "--title", "AgentBlind", "--password", msg]
