@@ -30,7 +30,8 @@ spec = importlib.util.spec_from_file_location("agentblind_server", ROOT / "serve
 srv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(srv)
 
-LONG = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+# Fake keys, built from pieces so secret scanners don't take them for real ones.
+LONG = "sk-" + "ant-api03-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
 WEIRD = "Pa$$w0rd!x\"q'z\\end"
 SHORT = "hunter2"
 
@@ -733,7 +734,7 @@ class TestAntigravityHooks(Base):
 
     @unittest.skipUnless(bk.find_uv(), "needs uv to store the caught value")
     def test_prompt_stops_the_call_and_locks_the_conversation(self):
-        key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789zz"
+        key = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789zz"  # fake
         event = {"conversationId": "conv-9", "lastUserInput": f"use {key} please"}
         code, out, _ = hook("antigravity-prompt", event)
         self.assertEqual(set(out), {"injectSteps", "terminationBehavior"})
