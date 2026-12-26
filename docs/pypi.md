@@ -56,5 +56,8 @@ blocks a key you paste into the chat yourself. Read the
 [security model](https://github.com/shahabzebare/agentblind#security-model-read-this) before
 you rely on it.
 
+No account and no telemetry: see the
+[privacy policy](https://github.com/shahabzebare/agentblind/blob/main/PRIVACY.md).
+
 MIT licensed. Source, issues and design notes:
 [github.com/shahabzebare/agentblind](https://github.com/shahabzebare/agentblind).

@@ -632,6 +632,9 @@ What reaches the network:
 
 The OCR for the screen guard runs offline.
 
+[PRIVACY.md](PRIVACY.md) is the full privacy policy: what is stored where, what your agent
+sees and how to delete it all.
+
 ## Platform notes
 
 <details>
@@ -701,6 +704,7 @@ server/run-server, run-server.cmd  find uv and start the server (POSIX / Windows
 desktop/manifest.json            Claude Desktop extension manifest (.mcpb)
 scripts/build_mcpb.py            builds dist/agentblind.mcpb (stdlib; needs uv and npx)
 scripts/build_pypi.py            builds the PyPI package in dist/pypi/ (stdlib; needs uv)
+PRIVACY.md                       privacy policy
 docs/pypi.md                     the PyPI package's page
 server.json                      the official MCP Registry entry
 glama.json                       lets the maintainer claim the Glama listing
