@@ -311,6 +311,23 @@ def redact(text: str, data: dict):
     return "".join(out), sorted(hits)
 
 
+def partial_secret(text: str, data: dict) -> int:
+    """Where a stored secret may start in text and run past its end (len(text) if nowhere).
+    For streams: a value with line breaks arrives in pieces."""
+    n = len(text)
+    lengths = {}
+    for meta in data.get("secrets", {}).values():
+        for fp in meta.get("fps") or []:
+            lengths[fp["prefix"]] = max(fp["len"], lengths.get(fp["prefix"], 0))
+    if not data.get("salt") or not lengths:
+        return n
+    key = bytes.fromhex(data["salt"])
+    for i in range(max(0, n - max(lengths.values()) + 1), n - PREFIX_LEN + 1):
+        if i + lengths.get(_mac(key, text[i : i + PREFIX_LEN]), 0) > n:
+            return i
+    return n
+
+
 # ------------------------------------------------- masking unknown secrets
 _SECRETY = r"(?:key|secret|token|passw(?:or)?d|pwd|pass|credential|dsn|private)"
 _KV_RE = re.compile(

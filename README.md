@@ -549,6 +549,11 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   with an exit trap: it always exits 0, and a failure ends with `[exit code N]` on stderr.
   Turn this off with `AGENTBLIND_SAFE_EXIT=off` (failed output is then not redacted).
   PowerShell commands and other MCP servers' error results are not covered yet.
+- **Monitor.** Claude Code gives what a command watched with its Monitor tool prints straight
+  to the model, past every hook that could redact it. So while secrets are stored,
+  AgentBlind sends that command's output through its own filter, line by line. Because the
+  command is rewritten, a narrow permission rule such as `Bash(npm test)` may ask again.
+  Monitor's WebSocket watches have no command to filter and are not redacted.
 - **Files Claude touched.** Claude Code shows the model a file it wrote or read when that
   file changes on disk, and re-reads recent files after compaction. So AgentBlind never
   fills a template in place, and the skill tells the agent to let `write_env` and

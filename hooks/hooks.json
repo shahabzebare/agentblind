@@ -14,7 +14,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell|Read|NotebookRead|Grep",
+        "matcher": "Bash|PowerShell|Read|NotebookRead|Grep|Monitor",
         "hooks": [
           {
             "type": "command",

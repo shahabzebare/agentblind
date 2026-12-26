@@ -7,14 +7,17 @@ that go through `uv run` (the prompt guard storing a value) are skipped without 
 """
 
 import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "hooks" / "guard.py"
@@ -29,6 +32,10 @@ import agentblind_common as bk  # noqa: E402
 spec = importlib.util.spec_from_file_location("agentblind_server", ROOT / "server" / "agentblind.py")
 srv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(srv)
+
+spec = importlib.util.spec_from_file_location("agentblind_guard", GUARD)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
 
 # Fake keys, built from pieces so secret scanners don't take them for real ones.
 LONG = "sk-" + "ant-api03-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
@@ -340,6 +347,78 @@ class TestFailedCommandsAreRedacted(Base):
     def test_denied_commands_stay_denied(self):
         code, out, _ = hook("pre", {"tool_name": "Bash", "tool_input": {"command": "printenv"}})
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class TestMonitorIsRedacted(Base):
+    """Claude Code's Monitor events skip PostToolUse, so the command's own output is filtered."""
+
+    PEM = "-----BEGIN FAKE-----\nAbCdEfGh01234567\nIjKlMnOp89012345\n-----END FAKE-----"
+
+    def pre(self, ti: dict):
+        return hook("pre", {"tool_name": "Monitor", "cwd": str(self.dir), "tool_input": ti})[1]
+
+    def start(self, cmd: str, shell: str = "bash"):
+        upd = self.pre({"command": cmd, "description": "d"})["hookSpecificOutput"]["updatedInput"]
+        self.assertEqual(upd["description"], "d")
+        return subprocess.Popen([shell, "-c", upd["command"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8")
+
+    def run_it(self, cmd: str, shell: str = "bash"):
+        p = self.start(cmd, shell)
+        out, err = p.communicate(timeout=30)
+        return p.returncode, out, err
+
+    def test_hook_matches_monitor(self):
+        pre = json.loads((ROOT / "hooks" / "hooks.json").read_text("utf-8"))["hooks"]["PreToolUse"]
+        self.assertTrue(any("Monitor" in h["matcher"].split("|") for h in pre))
+
+    def test_output_is_redacted_and_exit_code_kept(self):
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            for cmd, code in ((f"echo 'x {LONG} y'; exit 3 # comment", 3), (f"cat <<EOF\nx {LONG} y\nEOF", 0),
+                              (f"printf 'x %s y' {LONG}", 0)):
+                rc, out, err = self.run_it(cmd, shell)
+                self.assertEqual(rc, code, (shell, cmd, err))
+                self.assertEqual(out.strip(), "x [REDACTED:agentblind:LONG_KEY] y")
+
+    def test_secret_over_several_lines(self):
+        srv.store_secret("FAKE_PEM", self.PEM)
+        _, out, _ = self.run_it(f"echo a; echo '{self.PEM}'; echo '-----BEGIN other'; echo b")
+        self.assertEqual(out, "a\n[REDACTED:agentblind:FAKE_PEM]\n-----BEGIN other\nb\n")
+
+    def test_lines_arrive_as_they_come(self):
+        p = self.start("echo first; read -t 20 x < <(sleep 20); echo last")
+        try:
+            t = time.monotonic()
+            self.assertEqual(p.stdout.readline(), "first\n")
+            self.assertLess(time.monotonic() - t, 10)
+        finally:
+            p.kill()
+            p.stdout.close()
+            p.stderr.close()
+            p.wait()
+
+    def test_protected_file_is_denied(self):
+        (self.dir / ".env").write_text("A=1", "utf-8")
+        data = bk.load_index()
+        bk.record_file(data, self.dir / ".env")
+        bk.save_index(data)
+        out = self.pre({"command": "tail -f .env"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_left_alone(self):
+        self.assertIsNone(self.pre({"ws": {"url": "wss://example.com"}}))
+        shutil.rmtree(HOME)
+        self.assertIsNone(self.pre({"command": "echo hi"}))
+
+    def test_line_that_cannot_be_checked_is_hidden(self):
+        out = io.BytesIO()
+        with mock.patch.object(guard.bk, "redact", side_effect=ValueError(LONG)):
+            guard.stream(io.BytesIO(f"x {LONG}\n".encode()), out)
+        self.assertNoValues(out.getvalue().decode())
+        self.assertIn("could not check this line", out.getvalue().decode())
 
 
 LAUNCHER = ROOT / "hooks" / "run-guard.sh"
