@@ -14,6 +14,7 @@ change, so check the linked docs if a step doesn't match.
 | [Official MCP Registry](https://registry.modelcontextprotocol.io/) | `io.github.shahabzebare/agentblind` | `release.yml` (GitHub OIDC) |
 | [Anthropic's plugin directory](https://claude.ai/directory) (Claude Code, Cowork, chat) | `agentblind` | Not listed: needs a Verified organization (below) |
 | [Glama](https://glama.ai/mcp/servers/shahabzebare/agentblind) | `shahabzebare/agentblind` | Listed and claimed; builds on each GitHub release |
+| [M8ven](https://m8ven.ai/mcp/shahabzebare/agentblind) | `shahabzebare/agentblind` | Listed by M8ven itself; it grades the code on GitHub, so nothing is published there |
 | Smithery | | Not available: Smithery's accounts, API keys and CLI stopped working on Oct 31 |
 | mcp.so | | Not listed: submissions are paid ($69 or $99) as of 2026-12-26 |
 | Awesome lists | links to the repo | Nothing to update |

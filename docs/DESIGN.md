@@ -27,7 +27,7 @@ only ever handling a secret's **name**.
 
 | Path | Role | Deps |
 | --- | --- | --- |
-| `server/agentblind.py` | MCP server (`serve`) + CLI (`set`, `list`, `copy`, `rename`, `delete`, `doctor`, `screen-test`) | uv script: `mcp>=1.2,<2`, `keyring`, `pyperclip` |
+| `server/agentblind.py` | MCP server (`serve`) + CLI (`set`, `list`, `copy`, `rename`, `delete`, `doctor`, `screen-test`) | uv script: `mcp>=1.7,<2` (the first version with tool annotations), `keyring`, `pyperclip` |
 | `server/run-server`, `server/run-server.cmd` | What `plugin.json` starts: find uv (as below) and exec `uv run --script agentblind.py serve`; without uv, print `uv was not found` to stderr and exit 127 (stdout stays clean for MCP) | POSIX `sh` / Windows `cmd` |
 | `lib/find-uv.sh` | The uv search shared by the two POSIX launchers: `AGENTBLIND_UV`, PATH, `UV_INSTALL_DIR`, `XDG_BIN_HOME`, `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`. `find_uv()` in `agentblind_common.py` and `run-server.cmd` mirror it | POSIX `sh` |
 | `desktop/manifest.json` | Claude Desktop extension manifest (MCPB `manifest_version` 0.4, server type `uv`, platforms darwin and win32). Its version must equal `plugin.json`'s (a test checks), and its `tools` list must match the server's (a test checks) | — |
@@ -79,6 +79,26 @@ non-secret lines so the agent never edits the file), `inject_template`
 (redacts the whole file before truncating),
 `copy_secret` (auto-clear), `paste_secret` (clipboard + Cmd/Ctrl+V, clipboard restored),
 `delete_secret`.
+
+### Tool hints
+
+Every tool sends the four MCP hints (`ToolAnnotations`). Some agents use them to decide
+whether to ask the user first, so each hint states the most a tool can do, never the usual
+case. They are hints, not a guard: nothing in AgentBlind relies on them.
+
+| Tool | Read-only | Destructive | Idempotent | Open world | Why |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `list_secrets` | yes | no | yes | no | Reads the index and the files it names |
+| `view_masked` | yes | no | yes | no | Reads one file. After an upgrade it may refresh fingerprints in `index.json` |
+| `request_secret` | no | yes | no | no | `overwrite=true` replaces a stored value, and each call opens a dialog |
+| `write_env` | no | yes | yes | no | Replaces the values of existing variables |
+| `inject_template` | no | yes | yes | no | Replaces the output file |
+| `run_with_secrets` | no | yes | no | yes | Runs any command |
+| `copy_secret` | no | yes | no | no | Replaces what the user had on the clipboard and doesn't put it back |
+| `paste_secret` | no | yes | no | yes | Types into whatever app or web page has focus, and can press Enter |
+| `delete_secret` | no | yes | yes | no | The value can't be recovered |
+
+Idempotent ignores the `last_used` date, which every use updates.
 
 ## Hooks
 
@@ -333,6 +353,12 @@ non-secret lines so the agent never edits the file), `inject_template`
 
 ## Tested (Linux sandbox, Xvfb)
 
+After v0.9.2: 121 tests. The 12 new ones start the MCP server and call all 9 tools over stdio
+as an agent does, search every reply and the server's stderr for the stored values, compare the
+tool hints with the table above, and check the behaviour behind them (read-only tools change no
+file, idempotent ones can be repeated). The dialog, clipboard and keystroke programs are
+stand-ins on `PATH`, so this covers AgentBlind's side of them, not the real desktop.
+
 v0.9.2: 109 tests, adding the icons (512 px PNG, present in the bundle and at each manifest's
 path). Codex CLI 0.180.0 loaded the plugin and reported the logo; `mcpb validate` and
 `mcp-publisher validate` accept the new fields. The icon was not looked at in the apps.
@@ -420,8 +446,9 @@ import only the standard library.
 CI (`.github/workflows/tests.yml`): every push and pull request runs the tests on Ubuntu
 and macOS with Python 3.10 and 3.13 (bash, zsh and sh for the exit trap), with
 `AGENTBLIND_STORE=file` so no runner keychain is touched, and runs `claude plugin validate`.
-No test needs a display yet, so there is no Xvfb; dialog, clipboard and screen-guard tests
-are still manual (see v0.2.0 below).
+No test needs a display, so there is no Xvfb: the dialog, clipboard and paste tools run against
+stand-in programs, and the real ones and the screen guard are still tested by hand (see v0.2.0
+below).
 
 Not yet run in a live Claude Code session: the exit trap
 (check it doesn't add permission prompts for allow-listed commands), `onFailure`, and
