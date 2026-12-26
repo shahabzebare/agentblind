@@ -252,9 +252,12 @@ non-secret lines so the agent never edits the file), `inject_template`
     `.claude-plugin/icon.png` (the 512 px logo). The `icon`, `network` and URL fields were
     left out of `plugin.json` because Claude Code before 2.1.76 rejects unknown keys; the
     README's "Privacy and network access" section discloses the hosts instead.
-  - Smithery lists local servers from an uploaded `.mcpb`; Glama and mcp.so read the
-    GitHub repo; awesome-mcp-servers takes a PR. These are manual steps in
-    `docs/PUBLISHING.md`.
+  - Rechecked 2026-12-26: Glama lists AgentBlind from the repo (README carries its badge,
+    which awesome-mcp-servers requires). Anthropic's directory accepts local MCP servers,
+    command hooks and scripts only from Verified organizations, so AgentBlind waits on
+    verification; its secret scan also flagged the fake keys in `tests/`, now built from
+    pieces. Smithery stopped working on Oct 31 and mcp.so now charges, so both are
+    skipped. Details in `docs/PUBLISHING.md`.
 - **Relative paths (v0.5.0):** Claude Code sets `CLAUDE_PROJECT_DIR`; Codex starts plugin
   servers in the plugin folder, and other clients may use the home folder or `/`. When the
   server's working folder is one of those, it refuses relative paths and a
@@ -408,9 +411,10 @@ copies. The file fallback store is plaintext.
 4. Grow `tests/` (started in v0.3.0) to cover dialogs, clipboard and the screen guard,
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
 5. Publish. Done in the repo (v0.8.0): PyPI package, MCP Registry entry and the release
-   workflow that publishes both, plugin directory icon, `glama.json`. Waiting on the
-   maintainer's accounts: PyPI trusted publisher, first release, Anthropic directory
-   submission, Smithery, Glama, mcp.so, awesome lists (see `docs/PUBLISHING.md`). Later:
+   workflow that publishes both, plugin directory icon, `glama.json`. Live since
+   2026-12-25 on PyPI and the MCP Registry; Glama lists it. Waiting: claiming Glama,
+   Anthropic directory (needs a Verified organization), awesome lists (see
+   `docs/PUBLISHING.md`). Later:
    a one-click "Add to Cursor" link for the server (now possible with PyPI), Cursor
    marketplace plugin (`.cursor-plugin/`) and the Codex plugin directory.
 6. Windows live test and polish.
