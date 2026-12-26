@@ -16,6 +16,7 @@
     "developerName": "Shahab Zebari",
     "category": "Developer Tools",
     "websiteURL": "https://github.com/shahabzebare/agentblind",
+    "privacyPolicyURL": "https://github.com/shahabzebare/agentblind/blob/main/PRIVACY.md",
     "brandColor": "#8B7CFF",
     "composerIcon": "./docs/assets/logo-512.png",
     "logo": "./docs/assets/logo-512.png"
