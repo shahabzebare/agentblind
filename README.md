@@ -136,7 +136,9 @@ type **`/hooks`** and trust AgentBlind's three hooks.
 
 > [!IMPORTANT]
 > **Codex skips a plugin's hooks until you trust them**, so until you do you get the MCP
-> server and the skill, but no guards. Codex asks again after an update changes a hook.
+> server and the skill, but no guards. **After every AgentBlind update, open `/hooks` again**:
+> Codex skips a plugin's hooks until you re-trust them whenever an update changes a hook or a
+> script it runs, and most AgentBlind updates change `hooks/guard.py`.
 
 <details>
 <summary>No uv yet? Updating, removing, and Windows</summary>
@@ -558,7 +560,8 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   there: a pasted key reaches the model, and other extensions' output isn't redacted.
   In chat, let Claude call `request_secret` instead of pasting a key, and if you also use a
   filesystem or shell extension, don't approve reads of files that hold secrets.
-- **Codex.** The guards run only after you trust them in `/hooks`. Codex lets an action
+- **Codex.** The guards run only after you trust them in `/hooks`. Codex skips them again
+  after any update that changes a hook script, until you re-trust them. Codex lets an action
   through when a hook crashes or times out, so the guards there don't fail closed. Codex
   can't rewrite a tool result, so when output holds a stored secret AgentBlind blocks the
   result and hands Codex the redacted copy instead.
