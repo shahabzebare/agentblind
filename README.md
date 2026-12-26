@@ -736,7 +736,7 @@ no `pyproject.toml` in the repo on purpose: uv would treat the plugin folder as 
 when the hooks run `guard.py`, so the script writes one at build time.
 
 Publishing a GitHub release whose tag matches the version in `plugin.json` (for example
-`v0.9.0`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
+`v0.9.2`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
 MCP Registry entry. [docs/PUBLISHING.md](docs/PUBLISHING.md) has the one-time setup and the
 release checklist.
 

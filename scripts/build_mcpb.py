@@ -2,7 +2,7 @@
 """Build the Claude Desktop extension (dist/agentblind.mcpb) for the AgentBlind MCP server.
 
 The bundle holds only what the server needs: desktop/manifest.json, the server script,
-lib/agentblind_common.py and the license, plus a pyproject.toml made from the server's
+lib/agentblind_common.py, the license and the icon, plus a pyproject.toml made from the server's
 inline script metadata and a uv.lock pinned at build time. Claude Desktop runs the
 server with its own uv (manifest server type "uv"), so users don't need uv or Python.
 
@@ -34,6 +34,7 @@ FILES = [
     ("server/agentblind.py", "server/agentblind.py"),
     ("lib/agentblind_common.py", "lib/agentblind_common.py"),
     ("LICENSE", "LICENSE"),
+    ("docs/assets/logo-512.png", "icon.png"),
 ]
 
 

@@ -13,7 +13,7 @@ change, so check the linked docs if a step doesn't match.
 | [PyPI](https://pypi.org/project/agentblind/) | `agentblind` | `release.yml` (trusted publishing) |
 | [Official MCP Registry](https://registry.modelcontextprotocol.io/) | `io.github.shahabzebare/agentblind` | `release.yml` (GitHub OIDC) |
 | [Anthropic's plugin directory](https://claude.ai/directory) (Claude Code, Cowork, chat) | `agentblind` | Not listed: needs a Verified organization (below) |
-| [Glama](https://glama.ai/mcp/servers/shahabzebare/agentblind) | `shahabzebare/agentblind` | Listed; reads the repo. Not yet claimed |
+| [Glama](https://glama.ai/mcp/servers/shahabzebare/agentblind) | `shahabzebare/agentblind` | Listed and claimed; builds on each GitHub release |
 | Smithery | | Not available: Smithery's accounts, API keys and CLI stopped working on Oct 31 |
 | mcp.so | | Not listed: submissions are paid ($69 or $99) as of 2026-12-26 |
 | Awesome lists | links to the repo | Nothing to update |
@@ -112,6 +112,13 @@ listings.
 - [awesome-claude-code](https://github.com/hesreallyhim/awesome-claude-code): use the
   **Recommend a new resource** issue form on GitHub's website (the list doesn't take PRs).
   Category: *Hooks* (or *Tooling*). Description: the short description below.
+
+## Icon
+
+Use `docs/assets/logo-512.png` (512 x 512 PNG) wherever a store asks for a logo. The packages
+and the MCP Registry entry carry it already. cursor.directory shows the GitHub profile picture
+until a logo is uploaded on the listing's
+[edit page](https://grok-build.directory/plugins/agentblind/edit) (images up to 1 MB).
 
 ## Listing copy
 
