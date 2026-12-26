@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-27, v0.9.2. Author: Shahab Zebari.
+Status as of 2026-12-27, v0.9.3. Author: Shahab Zebari.
 
 ## Problem
 
@@ -354,7 +354,7 @@ Idempotent ignores the `last_used` date, which every use updates.
 
 ## Tested (Linux sandbox, Xvfb)
 
-After v0.9.2: 121 tests. The 12 new ones start the MCP server and call all 9 tools over stdio
+v0.9.3: 121 tests. The 12 new ones start the MCP server and call all 9 tools over stdio
 as an agent does, search every reply and the server's stderr for the stored values, compare the
 tool hints with the table above, and check the behaviour behind them (read-only tools change no
 file, idempotent ones can be repeated). The dialog, clipboard and keystroke programs are
