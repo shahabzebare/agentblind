@@ -368,8 +368,8 @@ class TestMcpTools(Base):
         self.assertNotIn(value, raw)
         self.assertEqual(self.stored()["NEW_KEY"], value)
         dialog = (self.fake / "dialog").read_text()
-        # zenity hides a single "_", so the name reaches it with the underscore doubled.
-        self.assertIn("NEW__KEY", dialog)
+        # zenity (Linux) hides a single "_", so there the name arrives with it doubled.
+        self.assertIn("NEW__KEY" if sys.platform == "linux" else "NEW_KEY", dialog)
         self.assertIn("for the tests", dialog)
 
     def test_request_secret_replaces_only_with_overwrite(self):
