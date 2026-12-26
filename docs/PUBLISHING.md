@@ -88,8 +88,8 @@ flag them.
 
 Glama already lists AgentBlind at
 [glama.ai/mcp/servers/shahabzebare/agentblind](https://glama.ai/mcp/servers/shahabzebare/agentblind).
-To manage the listing, sign in to Glama with GitHub and press **Claim**: `glama.json` in
-the repo names `shahabzebare` as the maintainer. The README shows Glama's badge, which
+It is claimed: `glama.json` in the repo names `shahabzebare` as the maintainer, who manages it
+by signing in to Glama with GitHub (keep that sign-in connected). The README shows Glama's badge, which
 awesome-mcp-servers asks for.
 
 ### Smithery and mcp.so

@@ -492,7 +492,7 @@ copies. The file fallback store is plaintext.
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
 5. Publish. Done in the repo (v0.8.0): PyPI package, MCP Registry entry and the release
    workflow that publishes both, plugin directory icon, `glama.json`. Live since
-   2026-12-25 on PyPI and the MCP Registry; Glama lists it. Waiting: claiming Glama,
+   2026-12-25 on PyPI and the MCP Registry; Glama lists it (claimed). Waiting:
    Anthropic directory (needs a Verified organization), awesome lists (see
    `docs/PUBLISHING.md`). Later:
    a one-click "Add to Cursor" link for the server (now possible with PyPI), Cursor
