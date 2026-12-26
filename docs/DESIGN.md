@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-25, v0.9.0. Author: Shahab Zebari.
+Status as of 2026-12-27, v0.9.2. Author: Shahab Zebari.
 
 ## Problem
 
@@ -286,6 +286,13 @@ non-secret lines so the agent never edits the file), `inject_template`
     verification; its secret scan also flagged the fake keys in `tests/`, now built from
     pieces. Smithery stopped working on Oct 31 and mcp.so now charges, so both are
     skipped. Details in `docs/PUBLISHING.md`.
+- **Icons (v0.9.2).** Every format that takes an icon points at `docs/assets/logo-512.png`, so
+  there is one picture to change: `desktop/manifest.json` (packed as `icon.png`),
+  `.codex-plugin/plugin.json` (`interface.logo` and `composerIcon`), the Antigravity manifest
+  and `server.json` (an https URL on `main`). `.claude-plugin/icon.png` is a copy, because
+  Anthropic's directory looks for that name. Copilot and Gemini CLI manifests, OpenCode and
+  the MCP settings files have no icon field. 0.9.1 was skipped: Glama has a build with that
+  number that was never released here.
 - **More agents (v0.9.0).** Checked 2026-12 against each app's docs and, where a CLI could run
   against a local fake model server, against the real CLI.
   - Which ones: GitHub Copilot was the most used agent AgentBlind didn't cover, then OpenCode
@@ -325,6 +332,10 @@ non-secret lines so the agent never edits the file), `inject_template`
   ordinary output. The server holds the real values, so it can match them exactly.
 
 ## Tested (Linux sandbox, Xvfb)
+
+v0.9.2: 109 tests, adding the icons (512 px PNG, present in the bundle and at each manifest's
+path). Codex CLI 0.180.0 loaded the plugin and reported the logo; `mcpb validate` and
+`mcp-publisher validate` accept the new fields. The icon was not looked at in the apps.
 
 v0.9.0: 100 tests, adding the Copilot, Gemini, Devin and OpenCode modes, the OpenCode plugin
 driven by Node with stand-ins for both versions, `run-guard.sh` without an interpreter, and
@@ -481,7 +492,7 @@ copies. The file fallback store is plaintext.
    with Xvfb on Linux. GitHub Actions on Linux and macOS is in place.
 5. Publish. Done in the repo (v0.8.0): PyPI package, MCP Registry entry and the release
    workflow that publishes both, plugin directory icon, `glama.json`. Live since
-   2026-12-25 on PyPI and the MCP Registry; Glama lists it. Waiting: claiming Glama,
+   2026-12-25 on PyPI and the MCP Registry; Glama lists it (claimed). Waiting:
    Anthropic directory (needs a Verified organization), awesome lists (see
    `docs/PUBLISHING.md`). Later:
    a one-click "Add to Cursor" link for the server (now possible with PyPI), Cursor

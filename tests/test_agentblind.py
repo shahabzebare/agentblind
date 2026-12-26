@@ -553,6 +553,12 @@ class TestServerLauncher(unittest.TestCase):
         self.assertEqual(p.stdout, "")  # stdout is the MCP channel
 
 
+def png_size(path: Path) -> tuple:
+    head = path.read_bytes()[:24]
+    assert head[:8] == b"\x89PNG\r\n\x1a\n", path
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
 DESKTOP_MANIFEST = ROOT / "desktop" / "manifest.json"
 _bspec = importlib.util.spec_from_file_location("build_mcpb", ROOT / "scripts" / "build_mcpb.py")
 build_mcpb = importlib.util.module_from_spec(_bspec)
@@ -591,6 +597,10 @@ class TestDesktopExtension(unittest.TestCase):
             self.assertFalse(rel.startswith("hooks/"), "Desktop chat has no hooks")
         self.assertIn(("server/agentblind.py", self.manifest["server"]["entry_point"]),
                       build_mcpb.FILES)
+
+    def test_icon_is_a_512_px_png_in_the_bundle(self):
+        src = {rel: src for src, rel in build_mcpb.FILES}[self.manifest["icon"]]
+        self.assertEqual(png_size(ROOT / src), (512, 512))
 
     def test_pyproject_matches_inline_metadata(self):
         text = build_mcpb.pyproject(self.manifest)
@@ -653,6 +663,13 @@ class TestPyPIAndRegistry(unittest.TestCase):
         self.assertEqual(pkg["packageArguments"], [{"type": "positional", "value": "serve"}])
         self.assertLessEqual(len(self.server["description"]), 100)
 
+    def test_registry_icon_is_the_logo_in_the_repo(self):
+        base = "https://raw.githubusercontent.com/shahabzebare/agentblind/main/"
+        (icon,) = self.server["icons"]
+        self.assertTrue(icon["src"].startswith(base))
+        width, height = png_size(ROOT / icon["src"][len(base):])
+        self.assertEqual(icon["sizes"], [f"{width}x{height}"])
+
     def test_registry_json_adds_the_mcpb_with_its_hash(self):
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:
@@ -707,6 +724,9 @@ class TestCodexHooks(Base):
         for key in ("skills", "mcpServers", "hooks"):
             self.assertTrue(manifest[key].startswith("./"), key)
             self.assertTrue((ROOT / manifest[key]).exists(), key)
+        for key in ("composerIcon", "logo"):  # Codex drops a path without the leading ./
+            self.assertTrue(manifest["interface"][key].startswith("./"), key)
+            self.assertEqual(png_size(ROOT / manifest["interface"][key]), (512, 512), key)
         server = json.loads((ROOT / manifest["mcpServers"]).read_text())["mcpServers"]["agentblind"]
         self.assertEqual(server["cwd"], "./")  # Codex resolves this against the plugin root
         self.assertTrue((ROOT / server["args"][0]).is_file())
