@@ -5,6 +5,8 @@ Claude Code (hooks/hooks.json):
   guard.py pre     PreToolUse:  block commands/reads that would print secret material
   guard.py post    PostToolUse: redact any stored secret that shows up in tool output
   guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message
+  guard.py stream  not a hook: a line filter that `pre` puts behind a Monitor command, whose
+                   events reach Claude without passing any hook that could redact them
 
 GitHub Copilot (CLI, app, and VS Code's Copilot agent) installs the same Claude Code plugin
 and runs the same three hooks, but names the tool result `tool_result` and replaces it with
@@ -222,6 +224,21 @@ def wrap_for_redaction(tool: str, ti: dict, client: str = "claude"):
     return dict(ti, command=EXIT_TRAP + "\n" + cmd)
 
 
+def wrap_monitor(ti: dict):
+    """updatedInput that sends a Monitor command's output through `guard.py stream`, or None.
+    Claude Code hands each Monitor event straight to the model: PostToolUse sees only the
+    "started" result. The newlines keep a trailing comment or heredoc in the command intact,
+    and pipefail keeps its exit code."""
+    cmd = ti.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None  # a WebSocket watch has no command to filter
+    launcher = shlex.quote((ROOT / "hooks" / "run-guard.sh").as_posix())
+    tail = f"\n) | sh {launcher} stream"
+    if cmd.endswith(tail):
+        return None
+    return dict(ti, command=f"set -o pipefail\n(\n{cmd}{tail}")
+
+
 def event_cwd(event: dict) -> str:
     roots = event.get("workspace_roots") or event.get("workspacePaths") or []
     return event.get("cwd") or (roots[0] if roots and isinstance(roots[0], str) else "") or os.getcwd()
@@ -250,12 +267,12 @@ def pre(event: dict, client: str = "claude") -> int:
         for target in targets:
             if target and bk.norm(bk.resolve(target, cwd)) in protected:
                 return deny(f"{target} holds AgentBlind secrets.", client)
-    elif tool in ("Bash", "PowerShell"):
+    elif tool in ("Bash", "PowerShell", "Monitor"):
         reason = check_command(ti.get("command") or "", cwd, data, protected)
         if reason:
             return deny(reason, client)
         if data["secrets"]:
-            updated = wrap_for_redaction(tool, ti, client)
+            updated = wrap_monitor(ti) if tool == "Monitor" else wrap_for_redaction(tool, ti, client)
             if updated:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": "PreToolUse", "updatedInput": updated}}))
@@ -418,6 +435,44 @@ def redact_response(resp, data: dict):
     if big:
         notes.append("hid an output too large to check")
     return new, notes
+
+
+def stream(src, dst) -> int:
+    """Copy lines from src to dst (binary) as they come, with stored secrets hidden.
+
+    Holds text back only while it may be the first part of a secret that spans lines.
+    Fails closed: a line that can't be checked is replaced, never passed on."""
+    held, checked, data = "", None, {}
+    while True:
+        raw = src.readline(MAX_REDACT)
+        try:
+            text = held + raw.decode("utf-8", "replace")
+            held = ""
+            try:
+                st = bk.index_path().stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                stamp = None
+            if checked is None or stamp != checked[0]:  # a secret may be stored while this runs
+                checked, data = (stamp,), bk.load_index()
+            if len(text) > MAX_REDACT:
+                out = TOO_LARGE.format(n=len(text)) + "\n"
+            else:
+                out, _ = bk.redact(text, data)
+                if raw:
+                    cut = bk.partial_secret(out, data)
+                    out, held = out[:cut], out[cut:]
+        except Exception as exc:
+            held = ""
+            out = f"[AgentBlind could not check this line for secrets ({exc.__class__.__name__}), so it was hidden.]\n"
+        try:
+            dst.write(out.encode("utf-8", "replace"))
+            dst.flush()
+        except BrokenPipeError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return 0
+        if not raw:
+            return 0
 
 
 def own_tool(tool: str) -> bool:
@@ -817,6 +872,8 @@ def main() -> int:
     failClosed), and an internal error here blocks too. Errors name only the exception
     type, never its text, because the text could hold part of a prompt or a file."""
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "stream":
+        return stream(sys.stdin.buffer, sys.stdout.buffer)
     client, kind = MODES.get(mode, ("claude", ""))
     try:
         raw = sys.stdin.buffer.read().decode("utf-8", "replace")

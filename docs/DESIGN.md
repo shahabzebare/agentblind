@@ -38,7 +38,7 @@ only ever handling a secret's **name**.
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
 | `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt`; the same three for `gemini-*`, `devin-*` and `opencode-*`. GitHub Copilot uses the plain modes and is recognised by its event | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
-| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
+| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep, Monitor), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
 | `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
 | `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json` | Antigravity plugin. `.antigravity-plugin/` wins over a root `plugin.json`; without either, `agy plugin install` converts the Claude Code plugin, which drops the server (declared inline in `plugin.json`) and the prompt guard, and keeps Claude-format hooks that can't read Antigravity's events. Antigravity reads `mcp_config.json`, `hooks.json` and `skills/` only from the plugin root (it ignores `hooks/hooks.json` and `commands/`). The MCP entry runs `sh ${PLUGIN_ROOT}/server/run-server serve` with `cwd: ${PLUGIN_ROOT}` (the variable is expanded in `args`, `cwd` and `env`, not in `command`). Hooks run via `sh -c` in the plugin folder, so they call `sh ./hooks/run-guard.sh antigravity-*` | — |
@@ -90,6 +90,13 @@ non-secret lines so the agent never edits the file), `inject_template`
   variables (`*_KEY|TOKEN|SECRET|PASSWORD`). While secrets are stored, it rewrites every
   allowed Bash command (`updatedInput`) to start with an EXIT trap that makes it exit 0 and
   print `[exit code N]` on stderr when it failed (`AGENTBLIND_SAFE_EXIT=off` to disable).
+  It also rewrites a Monitor command to pipe its output through **stream**.
+- **stream:** not a hook but a line filter (`run-guard.sh stream`). Claude Code delivers
+  Monitor events as notifications, and `PostToolUse` sees only "started", so the output has
+  to be redacted at the source. It flushes each line, holds text back only while it may be
+  the first part of a stored value with line breaks, and hides a line it can't check.
+  Seen live with Claude Code 2.1.358. Commands that Claude Code moves to the background
+  need no such filter: Claude reads their output file with Read or Bash, which `post` covers.
 - **post:** fingerprint-redacts every string in any tool result via `updatedToolOutput`.
   A string over 2 MB is replaced with a notice; if redaction crashes, every string of 8+
   characters is replaced, keeping the output's shape. When the result has images and the
@@ -448,7 +455,7 @@ Claude Code's permission rules match allow-listed Bash commands.
 
 A deliberately adversarial agent can bypass the pattern guards. Failed PowerShell commands
 and error results from other MCP servers still skip redaction (`PostToolUseFailure` can't
-rewrite output). Values under 8 characters are not redacted by the hooks. If the agent
+rewrite output). Monitor's WebSocket watches aren't redacted. Values under 8 characters are not redacted by the hooks. If the agent
 wrote or read a file earlier in a session and a secret is later put into that same file,
 Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records

@@ -5,7 +5,8 @@
 #
 # MODE is pre|post|prompt (Claude Code and GitHub Copilot), cursor-shell|cursor-read|
 # cursor-post|cursor-prompt (Cursor), or CLIENT-pre|CLIENT-post|CLIENT-prompt, where CLIENT
-# is codex, antigravity, gemini, devin or opencode.
+# is codex, antigravity, gemini, devin or opencode. stream is not a hook: guard.py puts it
+# behind Claude Code's Monitor commands to redact their output line by line.
 #
 # Claude Code started from the Dock or Start menu often has a short PATH without
 # ~/.local/bin, where uv installs. So look for Python 3 and uv in the usual places
