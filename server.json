@@ -3,7 +3,7 @@
   "name": "io.github.shahabzebare/agentblind",
   "title": "AgentBlind",
   "description": "Keep secrets out of AI agent context: agents use secret names, never values. OS keychain.",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "websiteUrl": "https://github.com/shahabzebare/agentblind",
   "icons": [
     {
@@ -21,7 +21,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "agentblind",
-      "version": "0.9.2",
+      "version": "0.9.3",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
