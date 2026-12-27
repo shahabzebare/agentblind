@@ -490,9 +490,6 @@ def git_warning(path: Path) -> str:
     return ""
 
 
-_ENV_LINE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.]*)\s*=")
-
-
 # ============================================================== operations
 SCAN_LIMIT = 256 * 1024  # bytes of each recorded file that list_secrets checks
 # KEY=[REDACTED:...], "key": "[REDACTED:...]", key: [REDACTED:...] after redaction.
@@ -641,16 +638,15 @@ def op_write_env(file: str, mapping: dict, create: bool = True, plain: Optional[
     else:
         raise AgentBlindError(f"{path} does not exist (set create=true to create it).")
 
-    lines = text.splitlines(keepends=True)
-    done = []
-    for i, line in enumerate(lines):
-        m = _ENV_LINE.match(line)
-        if m and m.group(2) in values:
+    lines, done = [], []
+    for m, block in bk.env_blocks(text):  # a block is one variable, line breaks in its value included
+        if m and m.group(2) in values and "=" in m.group(3):
             var = m.group(2)
-            ending = line[len(line.rstrip("\r\n")):]
-            lines[i] = f"{m.group(1)}{var}={bk.dotenv_value(values[var])}{ending}"
+            ending = block[-1][len(block[-1].rstrip("\r\n")):]
+            block = [f"{m.group(1)}{var}={bk.dotenv_value(values[var])}{ending}"]
             if var not in done:
                 done.append(var)
+        lines += block
     added = [v for v in values if v not in done]
     if added:
         if lines and not lines[-1].endswith("\n"):
@@ -767,10 +763,12 @@ def op_view_masked(path: str, max_chars: int = 50000) -> str:
     if not p.exists():
         raise AgentBlindError(f"{p} does not exist.")
     text = redact_known(p.read_text("utf-8", errors="replace"), all_values())
-    text = bk.mask_secret_looking(text)
+    env = bk.is_env_name(os.path.basename(path)) or bk.is_env_path(p)
+    text = bk.mask_env_text(text) if env else bk.mask_secret_looking(text)
     truncated = len(text) > max_chars
     text = text[:max_chars]
-    return f"{p} (secrets masked)\n" + text + ("\n... [truncated]" if truncated else "")
+    how = "every value hidden unless clearly harmless" if env else "secrets masked"
+    return f"{p} ({how})\n" + text + ("\n... [truncated]" if truncated else "")
 
 
 def note_exposure(name: str) -> None:
@@ -836,6 +834,8 @@ without ever seeing their values. Refer to secrets by NAME only.
   paste_secret (a focused GUI field during computer use) or copy_secret (user pastes).
 - Never try to see a value: inspect files with view_masked instead of reading them, and do
   not print environment variables, read the keychain or read the clipboard.
+- That goes for every .env file, also one that was there before: view_masked shows its variable
+  names, and write_env changes a line (`plain` for values that aren't secret) and keeps the rest.
 - Pass full (absolute) file paths, and give run_with_secrets a `cwd`.
 - [REDACTED:agentblind:NAME] in any output means a secret was hidden from you; it is fine."""
 
@@ -906,8 +906,10 @@ def serve() -> None:
     @mcp.tool(annotations=ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     def view_masked(path: str) -> str:
-        """Show a file with all stored secrets and credential-looking values masked. Use this
-        instead of Read/cat for .env and config files."""
+        """Show a file with secrets masked. Use this instead of Read/cat for .env and config
+        files, including ones AgentBlind didn't write. In a .env file every variable name is
+        shown and every value is hidden unless it is clearly harmless (APP_ENV=local); in other
+        files, stored secrets and credential-looking values are hidden."""
         return op_view_masked(path)
 
     @mcp.tool(annotations=ToolAnnotations(

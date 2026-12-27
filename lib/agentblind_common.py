@@ -339,23 +339,253 @@ def partial_secret(text: str, data: dict) -> int:
     return n
 
 
+# ------------------------------------------------------------ .env files
+# Files that usually hold secrets, whoever wrote them, told apart by name only.
+_ENV_NAME = re.compile(r"^(?:\.env(?:[.\-_].+)?|.+\.env|\.envrc(?:\..+)?|\.dev\.vars(?:\..+)?)$", re.I)
+# .env.example and the like are made to be shared. ".agentblind" marks a template that holds names.
+_ENV_TEMPLATE = re.compile(
+    r"(?:^|[.\-_])(?:example|sample|template|tmpl|tpl|dist|schema|agentblind)(?=$|[.\-_])|\.d\.ts$", re.I)
+
+
+def env_guard_on() -> bool:
+    return os.environ.get("AGENTBLIND_ENV_GUARD", "on").lower() not in ("0", "off", "false", "no")
+
+
+def is_env_name(name: str) -> bool:
+    """Is this file name one that usually holds secrets (.env, .env.local, prod.env, ...)?"""
+    return bool(_ENV_NAME.match(name)) and not _ENV_TEMPLATE.search(name)
+
+
+def is_env_path(path: str) -> bool:
+    """is_env_name() for a path, looking through symlinks too."""
+    path = str(path)
+    return is_env_name(re.split(r"[/\\]", path)[-1]) or is_env_name(os.path.basename(norm(path)))
+
+
+_ENV_ASSIGN = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.\-]*)(\s*=[ \t]*|:[ \t]+)")
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
+
+
+def _quote_end(text: str, quote: str) -> int:
+    """Index of the first unescaped quote in text, or -1."""
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and quote != "'":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i
+        i += 1
+    return -1
+
+
+def env_blocks(text: str) -> list:
+    """Split a dotenv file into (match or None, [lines]). A quoted value with line breaks stays
+    in one block with its variable; every other line is a block of its own. The match's groups
+    are what comes before the name, the name, and the separator."""
+    lines, out, i = text.splitlines(keepends=True), [], 0
+    while i < len(lines):
+        m, j = _ENV_ASSIGN.match(lines[i]), i + 1
+        if m:
+            value = lines[i][m.end():]
+            quote = value[:1]
+            if quote and quote in "\"'`" and _quote_end(value[1:], quote) < 0:
+                for k in range(i + 1, len(lines)):
+                    if _quote_end(lines[k], quote) >= 0:
+                        j = k + 1
+                        break
+        out.append((m, lines[i:j]))
+        i = j
+    return out
+
+
 # ------------------------------------------------- masking unknown secrets
+# Provider key formats: (name to store it under, pattern).
+PATTERNS = [
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("ANTHROPIC_API_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
+    ("OPENAI_API_KEY", re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}")),
+    ("GITHUB_TOKEN", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("STRIPE_SECRET_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
+    ("AWS_ACCESS_KEY_ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("HF_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
+    ("GROQ_API_KEY", re.compile(r"\bgsk_[A-Za-z0-9]{40,}")),
+    ("XAI_API_KEY", re.compile(r"\bxai-[A-Za-z0-9]{40,}")),
+]
+HIDDEN = "[hidden]"
 _SECRETY = r"(?:key|secret|token|passw(?:or)?d|pwd|pass|credential|dsn|private)"
 _KV_RE = re.compile(
     rf"(?im)^(\s*(?:export\s+)?[\"']?[\w.\-]*{_SECRETY}[\w.\-]*[\"']?\s*[:=]\s*)(\S.*?)(\s*,?\s*)$"
 )
-_URL_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]+:)([^@\s/]+)(@)")
+_URL_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/\s@]*:)([^@\s/]+)(@)")
 _KEEP = {'""', "''", "null", "none", "~", "true", "false", "{", "[", "{}", "[]"}
 
 
 def mask_secret_looking(text: str) -> str:
-    """Hide values of keys that look like credentials (for view_masked)."""
+    """Hide values of keys that look like credentials, and known key formats (for view_masked
+    on files other than .env files)."""
 
     def kv(m):
         val = m.group(2)
         if val.lower() in _KEEP or "[REDACTED:" in val or "{{" in val:
             return m.group(0)
-        return m.group(1) + "[hidden]" + m.group(3)
+        return m.group(1) + HIDDEN + m.group(3)
 
+    for _, rx in PATTERNS:
+        text = rx.sub(HIDDEN, text)
     text = _KV_RE.sub(kv, text)
-    return _URL_CRED_RE.sub(lambda m: m.group(1) + "[hidden]" + m.group(3), text)
+    return _URL_CRED_RE.sub(lambda m: m.group(1) + HIDDEN + m.group(3), text)
+
+
+# In a .env file any value may be a secret, whatever its name (MAILCHIMP=..., DATABASE_URL=...).
+# So hide every value except those known to be harmless, instead of looking for bad ones.
+_HARMLESS_VALUES = {
+    "", "true", "false", "null", "none", "yes", "no", "on", "off", "enabled", "disabled",
+    "local", "localhost", "dev", "develop", "development", "test", "testing", "stage", "staging",
+    "prod", "production", "preview", "sandbox", "live",
+    "debug", "info", "notice", "warn", "warning", "error", "critical", "trace", "verbose", "silent",
+    "stack", "single", "daily", "stderr", "stdout", "json", "text", "log", "array",
+    "mysql", "mariadb", "pgsql", "postgres", "postgresql", "sqlite", "sqlsrv", "mongodb",
+    "redis", "phpredis", "predis", "memcached", "database", "file", "cookie", "sync", "sqs", "null",
+    "smtp", "sendmail", "mailgun", "ses", "postmark", "resend", "tls", "ssl", "starttls",
+    "s3", "public", "private", "utc", "en", "en_us", "pusher", "reverb", "ably",
+}
+_SECRETY_NAME = re.compile(_SECRETY + r"|auth|cred|salt|seed|cert|sign|hash|otp|pin(?:$|_)|code|webhook", re.I)
+_PLACEHOLDER = re.compile(r"\[REDACTED:agentblind:[A-Za-z0-9_.\-]+\]")
+_URL = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)([^/?#\s]*)([/?#].*)?$")
+_HOST = re.compile(r"^[A-Za-z0-9.\-]{1,100}(?::\d{1,5})?$")
+_PLAIN_COMMENT = re.compile(r"^[A-Za-z][A-Za-z'\-]{0,14}$")
+
+
+def _mask_env_value(name: str, raw: str) -> str:
+    """What to show for a value in a .env file."""
+    value = raw.strip()
+    if value[:1] in ("'", '"', "`") and value:
+        end = _quote_end(value[1:], value[0])
+        value = value[1:end + 1] if end >= 0 else value[1:]
+    else:
+        value = re.split(r"(?:^|\s)#", value, maxsplit=1)[0].strip()
+    known = _PLACEHOLDER.findall(raw)  # stored secrets, already replaced by their names
+    if known:
+        return known[0] if value == known[0] else " ".join([HIDDEN] + known)
+    if not value:
+        return ""
+    if _SECRETY_NAME.search(name):
+        return value if value.lower() in ("true", "false", "null", "none") else HIDDEN
+    if value.lower() in _HARMLESS_VALUES or re.match(r"^\d{1,5}$", value) or value in ("127.0.0.1", "0.0.0.0", "::1"):
+        return value
+    m = _URL.match(value)
+    if m:  # keep the server, hide the login, path and query
+        login, at, host = m.group(2).rpartition("@")
+        rest = m.group(3) or ""
+        # An "@" further on means a password with "/", "?" or "#" in it: what looks like the
+        # server is part of the login.
+        if "@" not in rest and _HOST.match(host) and not re.search(r"[A-Za-z0-9\-]{24,}", host):
+            return m.group(1) + (HIDDEN + "@" if at else "") + host + (rest if rest in ("", "/") else "/" + HIDDEN)
+    return HIDDEN
+
+
+def _env_name_ok(name: str) -> bool:
+    """A piece of a key can look like NAME= too (base64 ends in "="), so show only names that
+    look like names."""
+    mixed = re.search(r"[a-z]", name) and re.search(r"[A-Z]", name)
+    random = mixed and ((len(name) >= 16 and re.search(r"\d", name)) or (len(name) >= 20 and "_" not in name))
+    return len(name) <= 64 and not random
+
+
+def _mask_env_line(m, line: str) -> str:
+    """One line, or the first of a value with line breaks, without its line ending."""
+    if m:
+        if not _env_name_ok(m.group(2)):
+            return HIDDEN
+        return m.group(1) + m.group(2) + m.group(3).rstrip() + (" " if m.group(3)[:1] == ":" else "") \
+            + _mask_env_value(m.group(2), line[m.end():])
+    body = line.strip()
+    if not body:
+        return line
+    if body.startswith("#"):
+        text = body.lstrip("#").strip()
+        am = _ENV_ASSIGN.match(text)
+        if am:  # a variable that is commented out
+            return body[: len(body) - len(body.lstrip("#"))] + " " + _mask_env_line(am, text)
+        words = re.sub(r"[-=*_#~]{3,}|[.,:;!?()/&\"]+(?=\s|$)|(?<!\S)[(\"]+", " ", text).split()
+        if all(_PLAIN_COMMENT.match(w) for w in words) and not re.search(_SECRETY, text, re.I):
+            return line
+        return "# " + HIDDEN
+    return HIDDEN
+
+
+def mask_env_text(text: str) -> str:
+    """A .env file with its variable names shown and every value hidden that isn't known to be
+    harmless. Lines it can't read are hidden whole."""
+    out, pem, unclosed = [], False, False
+    for m, lines in env_blocks(text):
+        line = lines[0].rstrip("\r\n")
+        ending = lines[-1][len(lines[-1].rstrip("\r\n")):]
+        if pem or unclosed:
+            pem = pem and not any(_PEM_END.search(x) for x in lines)
+            if out[-1].strip() != HIDDEN:
+                out.append(HIDDEN + ending)
+            continue
+        out.append(_mask_env_line(m, line) + ending)
+        joined = "".join(lines)
+        pem = bool(_PEM_BEGIN.search(joined)) and not _PEM_END.search(joined)
+        if m and len(lines) == 1:
+            value = line[m.end():]
+            unclosed = value[:1] in ('"', "'", "`") and value != "" and _quote_end(value[1:], value[0]) < 0
+    return "".join(out)
+
+
+# How search tools and git show lines of a file: PATH:12:TEXT, PATH-12-TEXT, PATH:TEXT, a PATH
+# heading followed by numbered lines, or a diff.
+_ENV_FILE = r"((?:[^\n:]*[/\\])?((?:\.env|\.envrc|\.dev\.vars)(?:[.\-_][\w.\-]*?)?|[\w.\-]+?\.env))"
+_GREP_LINE = re.compile(rf"^(\s*)(?:[\w./^~\-]+:)??{_ENV_FILE}(:\d+[:\-]|-\d+-|:(?=\S))(.*)$", re.I)
+_GREP_HEAD = re.compile(rf"^\s*(?:file:\s*|[#=\-]+\s*)?[\"'`]?{_ENV_FILE}[\"'`]?:?\s*$", re.I)
+_GREP_NUMBERED = re.compile(r"^(\s*(?:Line\s+|L)?\d+\s*[:\-|]\s?)(.*)$", re.I)
+_DIFF_HEAD = re.compile(r"^diff --(?:git|cc|combined) ")
+_DIFF_FILE = re.compile(r"^(?:---|\+\+\+) (?:\"?[a-z]/)?(.*?)\"?\s*$")
+
+
+def mask_env_output(text: str):
+    """Hide values in lines that search tools or git took from a .env file.
+    Returns (new text, whether anything changed)."""
+    low = text.lower()
+    if ".env" not in low and ".dev.vars" not in low:
+        return text, False
+    out, heading, diff = [], False, False
+    for full in text.split("\n"):
+        line = full.rstrip("\r")
+        if _DIFF_HEAD.match(line):
+            heading, diff = False, False
+        f = _DIFF_FILE.match(line)
+        if f and (line.startswith("--- ") or line.startswith("+++ ")):
+            diff = (diff and line.startswith("+++ ")) or is_env_name(re.split(r"[/\\]", f.group(1))[-1])
+            out.append(full)
+            continue
+        if diff and line[:1] in ("+", "-", " "):
+            out.append(line[0] + mask_env_text(line[1:]))
+            continue
+        if diff and line[:1] not in ("@", "\\"):
+            diff = False  # the diff is over: "commit ..." in git log -p
+        if diff and line.startswith("@@"):  # git may add a line of the file after the second @@
+            out.append(re.sub(r"^(@@+ .*? @@+).*$", r"\1", line))
+            continue
+        m = _GREP_LINE.match(line)
+        if m and is_env_name(m.group(3)):
+            out.append(line[: m.start(5)] + mask_env_text(m.group(5)))
+            continue
+        h = _GREP_HEAD.match(line)
+        if h:
+            heading = is_env_name(h.group(2))
+        elif heading:
+            n = _GREP_NUMBERED.match(line)
+            if n:
+                out.append(n.group(1) + mask_env_text(n.group(2)))
+                continue
+            heading = not line.strip() or line.strip() == "--"
+        out.append(full)
+    new = "\n".join(out)
+    return new, new != text

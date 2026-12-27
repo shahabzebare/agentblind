@@ -45,7 +45,7 @@ own terminal, and it lands in your OS keychain. The agent works only with the se
 | --- | --- | --- |
 | 🔑 **Adding a key** | "Paste your Stripe key here", and the key is now in the chat transcript | The agent calls `request_secret`, a hidden dialog pops up on your screen, the key goes to your keychain |
 | 📄 **Writing `.env`** | The agent types the value into the file | `write_env` writes it; the agent only says `STRIPE_KEY` |
-| 👀 **Checking the file** | `cat .env` prints every key into the context | Blocked, or shown as `[REDACTED:agentblind:STRIPE_KEY]` |
+| 👀 **Checking the file** | `cat .env` prints every key into the context | Blocked, also for a `.env` you already had. `view_masked` shows the names with the values hidden |
 | 🖱️ **Computer use** | The agent refuses to type the key, or a screenshot shows it | `paste_secret` fills the focused field, and offline OCR blacks the key out of the next screenshots |
 | 💬 **A key pasted by mistake** | Sent to the model | Blocked before it's sent, saved to the keychain, and you're told its name |
 
@@ -417,10 +417,30 @@ Just ask for the task. The agent handles the rest:
 | --- | --- |
 | 🧰 **MCP server** (`server/agentblind.py`) | 9 tools: `list_secrets`, `request_secret`, `write_env`, `inject_template`, `run_with_secrets`, `view_masked`, `copy_secret`, `paste_secret`, `delete_secret`. Works with any MCP agent. Each tool tells the agent whether it only reads or can change things (MCP tool hints), which some agents use to decide when to ask you first: only `list_secrets` and `view_masked` are marked read-only. |
 | 💬 **Prompt guard** (hook) | If you paste a key into the chat by mistake, the message is blocked before it reaches the model. The key is saved to your keychain, and you're told its name. |
-| 🚫 **Read guard** (hook) | Blocks `cat .env`, `Read` on files AgentBlind wrote, `printenv`, clipboard reads and keychain reads. |
+| 🚫 **Read guard** (hook) | Blocks reading any `.env` file, whether AgentBlind wrote it or it was already there ([details](#env-files-you-already-have)), and other files AgentBlind wrote. Once you store a secret, it also blocks `printenv`, clipboard reads and keychain reads. |
 | 🕶️ **Output redaction** (hook) | If a stored secret shows up in any tool output (raw, base64, URL-encoded, or JSON-, dotenv- or shell-escaped), it's replaced with `[REDACTED:agentblind:NAME]` before the model sees it. This covers failing Bash commands too (see the security model). |
 | 🖼️ **Screen guard** (Claude Code hook) | After `paste_secret` or `copy_secret`, every screenshot is read with offline OCR, and any line showing the secret is blacked out ("hidden by AgentBlind") before the model sees it. |
 | 📘 **Skill + `/agentblind:add` and `/agentblind:list` commands** | Teach the agent the workflow so it uses AgentBlind instead of asking you for keys; store or list secrets from the chat box. |
+
+### `.env` files you already have
+
+Most projects have a `.env` before AgentBlind arrives, so the guards cover those too, from the
+moment you install it and with nothing stored yet. Files count by name: `.env`, `.env.local`,
+`.env.production`, `prod.env`, `.envrc`, `.dev.vars` and so on. Templates such as `.env.example`,
+`.env.sample` and `.env.template` stay readable.
+
+| The agent tries to | What happens |
+| --- | --- |
+| Read the file: `cat .env`, `grep KEY .env`, its own file reader | Blocked, and pointed to `view_masked`, which shows every variable name and hides every value that isn't clearly harmless (`APP_ENV=local` stays visible) |
+| Search the whole project, or run `git diff` | Runs, with the values from `.env` lines hidden |
+| Load the file: `source .env`, `docker compose --env-file .env up`, `node --env-file=.env` | Works as before |
+| Add or change a line | `write_env` does it and keeps the other lines. `echo "PORT=3000" >> .env` works too |
+| Replace the whole file with its file writer | Blocked, so values it never saw aren't lost |
+
+In Claude Code, a message in which you attach the file with `@.env` is stopped as well: write
+`.env` without the `@`. AgentBlind can't recognise a value it never stored, so if a program
+prints one, it isn't hidden. Store your important keys to cover that too. To turn this off, set
+`AGENTBLIND_ENV_GUARD=off`; files AgentBlind wrote stay protected.
 
 Each agent lets a hook do different things, and some have no hooks at all, so the protection
 differs:
@@ -433,7 +453,7 @@ differs:
 | Skill (how to work with secrets) | ✅ | ✅ | ➖ server's built-in instructions only | ✅ | ➖ same |
 | A key pasted into the chat is blocked and stored | ✅ | ✅ | ✅ | ⚠️ stopped before the model call and stored, but the message stays in the conversation, so that conversation is locked | ❌ |
 | Commands that would print a secret are blocked (`cat .env`, `printenv`, clipboard, keychain) | ✅ | ✅ | ✅ | ✅ | ❌ |
-| File reads of protected files are blocked | ✅ `Read`, `Grep` | ⚠️ via the shell only (Codex reads files with shell commands) | ✅ and also any file whose content holds a stored secret | ✅ `read_file`, `grep_search` | ❌ |
+| File reads of protected files (every `.env`, and files AgentBlind wrote) are blocked | ✅ `Read`, `Grep` | ⚠️ via the shell only (Codex reads files with shell commands) | ✅ and also any file whose content holds a stored secret | ✅ `read_file`, `grep_search` | ❌ |
 | A stored secret in a tool's output is hidden | ✅ every tool, including failed commands | ✅ shell commands and MCP tools | ⚠️ **other MCP servers only**: Cursor can't rewrite shell output, so a secret a command prints is visible (Cursor is told not to repeat it) | ✅ every tool, including failed commands | ❌ |
 | Screen guard for computer use | ✅ | ❌ | ❌ | ❌ | ❌ |
 | A guard that crashes or times out blocks the action | ✅ | ❌ Codex lets the action through | ✅ `failClosed` | ❌ Antigravity lets the action through | n/a |
@@ -446,7 +466,7 @@ In Codex, the guards run only after you trust them in `/hooks`.
 | Skill | ✅ | ✅ | ✅ | ➖ server's built-in instructions only |
 | A key pasted into the chat never reaches the model, and is stored | ✅ blocked | ✅ replaced by its name, and the message is sent | ✅ blocked | ✅ blocked |
 | Commands that would print a secret are blocked | ✅ | ✅ | ✅ | ✅ |
-| File reads of protected files are blocked | ✅ | ✅ | ✅ but not files you add with `@` | ✅ |
+| File reads of protected files (every `.env`, and files AgentBlind wrote) are blocked | ✅ | ✅ | ✅ but not files you add with `@` | ✅ |
 | A stored secret in a tool's output is hidden | ✅ including failed commands, but not the error text of a tool that fails outright | ✅ everything sent to the model, error text included | ✅ every tool, including failed commands | ✅ Devin CLI 3000.11.205 or later |
 | Screen guard for computer use | ❌ | ❌ | ❌ | ❌ |
 | A guard that crashes or times out blocks the action | ⚠️ a crash does before a tool runs; a timeout lets it through | ✅ | ❌ Gemini CLI lets the action through | ✅ `fail_closed` |
@@ -538,6 +558,17 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   tested inside a live macOS/Windows computer-use session, so run the live check above
   once. Text OCR can't detect at all (for example, a key rendered as an image or in an
   unusual font) can still get through.
+- **`.env` files AgentBlind didn't write.** The guard goes by the file's name and by what a command
+  does with it. It catches the usual ways to print a file, not every way: a script that opens the
+  file, a file name put together at run time, or a `.env` copied or renamed by another program gets
+  past it. AgentBlind has no fingerprint of values it never stored, so if your app, `docker compose
+  config` or a failing `source` prints one, it reaches the model. In Claude Code, while nothing is
+  stored, a folder search that ends with an error isn't covered either, because a failed command's
+  output can't be changed. In Cursor, the results of a folder search in the shell can't be changed at
+  all. Outside Claude Code, a message that attaches the file with `@` isn't stopped.
+- **What `view_masked` shows of a `.env` file.** Variable names, plain-word comments, numbers up to
+  5 digits, common settings (`local`, `true`, `smtp`) and the server part of a URL. Everything else is
+  `[hidden]`, and so is every value whose name suggests a secret.
 - Clipboard history tools (Windows clipboard history, Raycast, Alfred, ...) may record
   `copy_secret` and `paste_secret`.
 - Without a usable OS keychain (for example on a headless Linux server), values are stored
@@ -681,6 +712,7 @@ sees and how to delete it all.
 | `AGENTBLIND_STORE=file` | Force the file vault instead of the OS keychain |
 | `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher (in Antigravity, also the conversation lock) |
 | `AGENTBLIND_PRE_GUARD=off` | Disable the read guard (blocking `cat .env`, `printenv`, ...) |
+| `AGENTBLIND_ENV_GUARD=off` | Don't protect `.env` files AgentBlind didn't write |
 | `AGENTBLIND_PYTHON` | The Python the hooks run with, if the usual search picks the wrong one (`none` makes them use uv) |
 | `AGENTBLIND_SAFE_EXIT=off` | Don't make failing Bash commands exit 0 (failed commands' output is then not redacted). Restart Claude Code after changing it |
 | `AGENTBLIND_SCREEN_GUARD` | `recent` (default: after a paste or copy), `always` (every screenshot, all secrets) or `off` |
@@ -723,6 +755,7 @@ opencode/agentblind.js           OpenCode plugin: the server and the guards, for
 hooks/run-guard.sh               finds Python 3 or uv and runs guard.py
 hooks/screen_guard.py            OCR screenshot redaction (own uv env)
 lib/agentblind_common.py           shared stdlib helpers (no secret access)
+lib/agentblind_shell.py            does a shell command print a .env file? (for the read guard)
 skills/agentblind/SKILL.md         how the agent should handle secrets
 commands/add.md, commands/list.md /agentblind:add, /agentblind:list
 docs/DESIGN.md                   architecture, decisions, test status, roadmap
@@ -746,7 +779,7 @@ no `pyproject.toml` in the repo on purpose: uv would treat the plugin folder as 
 when the hooks run `guard.py`, so the script writes one at build time.
 
 Publishing a GitHub release whose tag matches the version in `plugin.json` (for example
-`v0.9.4`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
+`v0.10.0`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
 MCP Registry entry. [docs/PUBLISHING.md](docs/PUBLISHING.md) has the one-time setup and the
 release checklist.
 

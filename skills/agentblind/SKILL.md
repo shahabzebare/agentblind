@@ -14,6 +14,13 @@ tools put the real value where it needs to go.
   refuse a configuration task because it involves a secret: use AgentBlind.
 - Never try to see a value. Don't Read or `cat` files AgentBlind wrote, don't print
   environment variables, don't read the keychain or the clipboard. Hooks block these.
+- Treat every `.env` file as holding secrets, also one the project already had. Look at it with
+  `view_masked` (names shown, values hidden) and change it with `write_env`, which keeps the other
+  lines. Don't replace it with a new file. `.env.example` and other templates are fine to read.
+- To run something with the values of a `.env` file, load it without printing it:
+  `set -a; . ./.env; set +a; COMMAND`, `docker compose --env-file .env ...`, `node --env-file=.env ...`.
+- `[hidden]` means AgentBlind hid a value it doesn't know. It may be harmless. If you need it, ask
+  the user about that variable by name.
 - `[REDACTED:agentblind:NAME]` in any output means a value was hidden from you. That
   is expected; the real value is in place. Don't try to recover it.
 - Never create, Read, Edit or Write a file that holds (or will hold) a secret yourself.

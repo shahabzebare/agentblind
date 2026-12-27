@@ -60,7 +60,7 @@ WINDOWS = os.name == "nt"
 # What the installed copy needs: the server, its launchers, the guards and the skill.
 RUNTIME = [
     "server/agentblind.py", "server/run-server", "server/run-server.cmd",
-    "lib/agentblind_common.py", "lib/find-uv.sh",
+    "lib/agentblind_common.py", "lib/agentblind_shell.py", "lib/find-uv.sh",
     "hooks/guard.py", "hooks/run-guard.sh", "hooks/screen_guard.py",
     "skills/agentblind/SKILL.md", ".claude-plugin/plugin.json", "LICENSE",
     # Antigravity loads these from the plugin root.
