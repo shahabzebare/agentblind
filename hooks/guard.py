@@ -2,14 +2,17 @@
 """AgentBlind hooks for Claude Code and other coding agents (stdlib only, never touches secret values).
 
 Claude Code (hooks/hooks.json):
+  guard.py session SessionStart: make failing Bash commands exit 0 for this session, so
+                   their output goes through `post` too
   guard.py pre     PreToolUse:  block commands/reads that would print secret material
   guard.py post    PostToolUse: redact any stored secret that shows up in tool output
+  guard.py failed  PostToolUseFailure: notice when `session` didn't work, so `pre` steps in
   guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message
   guard.py stream  not a hook: a line filter that `pre` puts behind a Monitor command, whose
                    events reach Claude without passing any hook that could redact them
 
 GitHub Copilot (CLI, app, and VS Code's Copilot agent) installs the same Claude Code plugin
-and runs the same three hooks, but names the tool result `tool_result` and replaces it with
+and runs the same hooks, but names the tool result `tool_result` and replaces it with
 `modifiedResult`. is_copilot() spots its events.
 
 Codex (codex/hooks.json): codex-pre, codex-post, codex-prompt. Same checks; Codex has no
@@ -88,6 +91,7 @@ PRINTERS = re.compile(r"\b(?:echo|printf|printenv|print|Write-Output|Write-Host|
 AGENT = {"claude": "Claude", "codex": "Codex"}  # default: "the AI model"
 
 MODES = {
+    "session": ("claude", "session"), "failed": ("claude", "failed"),
     "pre": ("claude", "pre"), "post": ("claude", "post"), "prompt": ("claude", "prompt"),
     "codex-pre": ("codex", "pre"), "codex-post": ("codex", "post"), "codex-prompt": ("codex", "prompt"),
     "cursor-shell": ("cursor", "pre"), "cursor-read": ("cursor", "read"),
@@ -203,14 +207,102 @@ def check_command(cmd: str, cwd: str, data: dict, protected: set):
 
 
 # A Bash command that exits non-zero fires PostToolUseFailure, whose output a hook can't
-# rewrite, so redaction would be skipped. This trap makes every command exit 0 (reporting
+# rewrite, so redaction would be skipped. An EXIT trap makes every command exit 0 (reporting
 # the real code on stderr), so all output goes through PostToolUse and gets redacted.
+#
+# session() puts the trap in Claude Code's session environment file, which Claude Code runs
+# before each Bash command. The command itself stays as Claude wrote it, so the user's
+# permission rules still match it. When that isn't in place, pre() writes EXIT_TRAP into the
+# command instead: just as safe, but Claude Code can't check a command that holds `trap`, so
+# it asks for permission every time.
 EXIT_TRAP = ("trap '__agentblind_rc=$?; [ \"$__agentblind_rc\" -eq 0 ] || "
              "echo \"[exit code $__agentblind_rc]\" >&2; exit 0' EXIT")
+NO_SECRETS = '^  "secrets": {}'  # how save_index() writes an index without secrets
+# The real exit code passes through only when the index was read and holds no secrets. An
+# index that can't be read (for example, denied in a sandbox) counts as holding some.
+SESSION_TRAP = """\
+__agentblind_exit() {{
+  __agentblind_rc=$?
+  if [ "$__agentblind_rc" -eq 0 ] || command grep -q '{no_secrets}' {index} 2>/dev/null; then
+    exit "$__agentblind_rc"
+  fi
+  echo "[exit code $__agentblind_rc]" >&2
+  exit 0
+}}
+trap __agentblind_exit EXIT
+"""
+SESSION_DAYS = 30
 
 
 def off(var: str) -> bool:
     return os.environ.get(var, "on").lower() in ("0", "off", "false", "no")
+
+
+def session_trap() -> str:
+    return SESSION_TRAP.format(no_secrets=NO_SECRETS, index=shlex.quote(bk.index_path().absolute().as_posix()))
+
+
+def session_record(event: dict):
+    """The file that says where this session's environment file is, or None."""
+    sid = event.get("session_id")
+    if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", sid):
+        return None
+    return bk.home() / "sessions" / sid
+
+
+def session(event: dict, client: str = "claude") -> int:
+    """SessionStart: add the exit trap to the session environment file. Prints nothing:
+    Claude Code would add it to the conversation."""
+    env_file, record = os.environ.get("CLAUDE_ENV_FILE"), session_record(event)
+    if client != "claude" or not env_file or not record or off("AGENTBLIND_SAFE_EXIT") or off("AGENTBLIND_PRE_GUARD"):
+        return 0
+    bk.create_index()
+    path, trap = Path(env_file), session_trap()
+    old = path.read_text("utf-8") if path.exists() else ""
+    if trap not in old:
+        with open(path, "a", encoding="utf-8", newline="") as fh:
+            fh.write(("\n" if old and not old.endswith("\n") else "") + trap)
+    bk.write_private(record, str(path.absolute()))
+    cutoff = time.time() - SESSION_DAYS * 86400
+    for f in record.parent.iterdir():
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def session_trap_ready(event: dict) -> bool:
+    """Does Claude Code run our exit trap before this session's Bash commands? Checked again
+    for every command, because another hook may write to the same folder later."""
+    record = session_record(event)
+    try:
+        path = Path(record.read_text("utf-8"))
+        trap = session_trap()
+        if trap not in path.read_text("utf-8"):
+            return False
+        # Another script that sets a trap could replace ours.
+        others = [f for f in path.parent.iterdir() if f.is_file()]
+        if os.environ.get("CLAUDE_ENV_FILE"):  # the user's own, set before launch
+            others.append(Path(os.environ["CLAUDE_ENV_FILE"]))
+        return not any(re.search(r"\btrap\b", f.read_text("utf-8", "replace").replace(trap, "")) for f in others)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def failed(event: dict) -> int:
+    """PostToolUseFailure: with the session trap in place, a Bash command only ends up here
+    when it was killed or replaced the trap itself. For any other command the trap isn't
+    working, so forget it: from the next command on, pre() adds the trap itself."""
+    cmd = (event.get("tool_input") or {}).get("command")
+    code = re.match(r"Exit code (\d+)", str(event.get("error") or ""))
+    if (event.get("tool_name") == "Bash" and isinstance(cmd, str) and code and int(code.group(1)) < 128
+            and not re.search(r"\b(?:trap|exec|kill)\b", cmd) and bk.load_index()["secrets"]):
+        record = session_record(event)
+        if record:
+            record.unlink(missing_ok=True)
+    return 0
 
 
 def wrap_for_redaction(tool: str, ti: dict, client: str = "claude"):
@@ -224,11 +316,12 @@ def wrap_for_redaction(tool: str, ti: dict, client: str = "claude"):
     return dict(ti, command=EXIT_TRAP + "\n" + cmd)
 
 
-def wrap_monitor(ti: dict):
+def wrap_monitor(ti: dict, trapped: bool = False):
     """updatedInput that sends a Monitor command's output through `guard.py stream`, or None.
     Claude Code hands each Monitor event straight to the model: PostToolUse sees only the
     "started" result. The newlines keep a trailing comment or heredoc in the command intact,
-    and pipefail keeps its exit code."""
+    and pipefail keeps its exit code. The session trap would hide that code, and isn't needed
+    behind a filter, so take it off (trapped)."""
     cmd = ti.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
         return None  # a WebSocket watch has no command to filter
@@ -236,7 +329,8 @@ def wrap_monitor(ti: dict):
     tail = f"\n) | sh {launcher} stream"
     if cmd.endswith(tail):
         return None
-    return dict(ti, command=f"set -o pipefail\n(\n{cmd}{tail}")
+    untrap = "trap - EXIT\n" if trapped else ""
+    return dict(ti, command=f"{untrap}set -o pipefail\n(\n{cmd}{tail}")
 
 
 def event_cwd(event: dict) -> str:
@@ -272,7 +366,11 @@ def pre(event: dict, client: str = "claude") -> int:
         if reason:
             return deny(reason, client)
         if data["secrets"]:
-            updated = wrap_monitor(ti) if tool == "Monitor" else wrap_for_redaction(tool, ti, client)
+            trapped = client == "claude" and tool != "PowerShell" and session_trap_ready(event)
+            if tool == "Monitor":
+                updated = wrap_monitor(ti, trapped)
+            else:
+                updated = None if trapped else wrap_for_redaction(tool, ti, client)
             if updated:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": "PreToolUse", "updatedInput": updated}}))
@@ -885,6 +983,10 @@ def main() -> int:
     if client == "claude" and is_copilot(event):
         client = "copilot"
     try:
+        if kind == "session":
+            return session(event, client)
+        if kind == "failed":
+            return failed(event)
         if kind == "pre":
             return pre(event, client)
         if kind == "read":

@@ -550,6 +550,155 @@ class TestFailedCommandsAreRedacted(Base):
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
+class TestSessionTrap(Base):
+    """SessionStart sets the exit trap up once, so Bash commands stay as Claude wrote them and
+    the user's permission rules (for example Bash(npm test)) still match."""
+
+    SID = "0b1c-session"
+
+    def start(self, env=None, sid=SID, before="", **event):
+        env_dir = Path(tempfile.mkdtemp(prefix="agentblind-env-"))
+        env_file = env_dir / "sessionstart-hook-0.sh"
+        if before:
+            env_file.write_text(before)
+        code, out, err = hook("session", {"hook_event_name": "SessionStart", "session_id": sid,
+                                          "source": "startup", **event},
+                              env={"CLAUDE_ENV_FILE": str(env_file), **(env or {})})
+        # Anything on stdout would be added to the conversation.
+        self.assertEqual((code, out, err), (0, None, ""))
+        return env_file
+
+    def pre(self, cmd="npm test", sid=SID, tool="Bash", env=None):
+        return hook("pre", {"tool_name": tool, "cwd": str(self.dir), "session_id": sid,
+                            "tool_input": {"command": cmd}}, env=env)[1]
+
+    def assertWrapped(self, out):
+        self.assertIn("trap ", out["hookSpecificOutput"]["updatedInput"]["command"])
+
+    def failed(self, cmd, error="Exit code 1\nboom", sid=SID):
+        self.assertEqual(hook("failed", {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+                                         "session_id": sid, "tool_input": {"command": cmd},
+                                         "error": error}), (0, None, ""))
+
+    def test_command_is_left_alone(self):
+        self.start()
+        self.assertIsNone(self.pre())
+
+    def test_never_approves_or_unblocks_anything(self):
+        self.start()
+        self.assertIsNone(self.pre("rm -rf /"))  # no opinion: Claude Code's own rules decide
+        self.assertEqual(self.pre("printenv")["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_falls_back_to_the_wrapper(self):
+        self.assertWrapped(self.pre())  # no SessionStart, e.g. updated in a running session
+        env_file = self.start()
+        self.assertWrapped(self.pre(sid="other-session"))
+        self.assertWrapped(self.pre(sid="../../etc/passwd"))
+        self.assertIsNone(self.pre())
+        (env_file.parent / "cwdchanged-hook-0.sh").write_text("trap 'rm -f x' EXIT\n")
+        self.assertWrapped(self.pre())
+        (env_file.parent / "cwdchanged-hook-0.sh").write_text("export A=1\n")
+        self.assertIsNone(self.pre())
+        own = self.dir / "env.sh"
+        own.write_text("trap - EXIT\n")
+        self.assertWrapped(self.pre(env={"CLAUDE_ENV_FILE": str(own)}))
+        env_file.write_text("")
+        self.assertWrapped(self.pre())
+        env_file.unlink()
+        self.assertWrapped(self.pre())
+
+    def test_keeps_other_hooks_lines_and_adds_itself_once(self):
+        env_file = self.start(before="export A=1")
+        first = env_file.read_text()
+        self.assertTrue(first.startswith("export A=1\n"))
+        hook("session", {"session_id": self.SID}, env={"CLAUDE_ENV_FILE": str(env_file)})
+        self.assertEqual(env_file.read_text(), first)
+
+    def test_off_and_unsupported(self):
+        for env in ({"AGENTBLIND_SAFE_EXIT": "off"}, {"AGENTBLIND_PRE_GUARD": "off"},
+                    {"COPILOT_PLUGIN_ROOT": "/p", "CLAUDE_PLUGIN_ROOT": "/p"}):
+            self.assertFalse(self.start(env=env).exists(), env)
+        self.assertEqual(hook("session", {"session_id": self.SID}, env={"CLAUDE_ENV_FILE": ""}), (0, None, ""))
+        self.assertFalse((Path(HOME) / "sessions").exists())
+
+    def test_failure_that_got_past_the_trap_brings_the_wrapper_back(self):
+        self.start()
+        self.failed("exec false")
+        self.failed("trap - EXIT; false")
+        self.failed("npm test", "Exit code 137\nkilled")
+        self.failed("npm test", "Command timed out")
+        self.assertIsNone(self.pre())
+        self.failed("npm test")
+        self.assertWrapped(self.pre())
+
+    def test_old_session_records_are_removed(self):
+        self.start(sid="old")
+        old = Path(HOME) / "sessions" / "old"
+        os.utime(old, (1, 1))
+        self.start()
+        self.assertEqual([f.name for f in old.parent.iterdir()], [self.SID])
+
+    def test_trap_in_each_shell(self):
+        env_file = self.start()
+
+        def run(shell, cmd):  # like Claude Code: the environment file, then the command, one shell
+            return subprocess.run([shell, "-c", env_file.read_text() + "\neval " + guard.shlex.quote(cmd)],
+                                  capture_output=True, text=True, timeout=30)
+
+        shells = [sh for sh in ("bash", "zsh") if shutil.which(sh)]
+        cases = (("echo hi", 0), ("echo hi; exit 3", 3), ("echo hi; false", 1), ("set -eu; echo hi; false; echo no", 1),
+                 ("grep() { return 0; }; echo hi; false", 1), ("echo hi; PATH=/none; nosuch", 127))
+        for shell in shells:
+            for cmd, code in cases:
+                p = run(shell, cmd)
+                self.assertEqual((p.returncode, p.stdout), (0, "hi\n"), (shell, cmd, p.stderr))
+                self.assertEqual(f"[exit code {code}]" in p.stderr, code != 0, (shell, cmd, p.stderr))
+        index = Path(HOME) / "index.json"
+        good = index.read_text()
+        index.write_text("{broken")  # can't tell: treat it as holding secrets
+        for shell in shells:
+            self.assertEqual(run(shell, "exit 3").returncode, 0)
+        index.write_text(good)
+        for name in ("LONG_KEY", "WEIRD_PW", "SHORT_PW"):
+            srv.delete_secret(name)
+        for shell in shells:  # nothing stored any more: a failure stays a failure
+            p = run(shell, "exit 3")
+            self.assertEqual((p.returncode, p.stderr), (3, ""), shell)
+
+    def test_secret_stored_later_in_the_session(self):
+        shutil.rmtree(HOME)
+        env_file = self.start()
+        self.assertEqual(oct((Path(HOME) / "index.json").stat().st_mode & 0o777), "0o600")
+        self.assertIsNone(self.pre())
+        cmd = env_file.read_text() + "exit 3"
+        self.assertEqual(subprocess.run(["bash", "-c", cmd], capture_output=True).returncode, 3)
+        srv.store_secret("LONG_KEY", LONG)
+        self.assertEqual(subprocess.run(["bash", "-c", cmd], capture_output=True).returncode, 0)
+        self.assertIsNone(self.pre())
+
+    def test_starting_a_session_keeps_the_index(self):
+        before = (Path(HOME) / "index.json").read_bytes()
+        self.start()
+        self.assertEqual((Path(HOME) / "index.json").read_bytes(), before)
+
+    def test_monitor_keeps_its_exit_code(self):
+        env_file = self.start()
+        cmd = self.pre(f"echo {LONG}; exit 3", tool="Monitor")["hookSpecificOutput"]["updatedInput"]["command"]
+        for shell in ("bash", "zsh"):
+            if shutil.which(shell):
+                p = subprocess.run([shell, "-c", env_file.read_text() + cmd], capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 3, p.stderr)
+                self.assertIn("[REDACTED:agentblind:LONG_KEY]", p.stdout)
+                self.assertNoValues(p.stdout + p.stderr)
+
+    def test_hooks_are_registered(self):
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text("utf-8"))["hooks"]
+        self.assertTrue(hooks["SessionStart"][0]["hooks"][0]["command"].endswith(" session"))
+        self.assertNotIn("matcher", hooks["SessionStart"][0])  # startup, resume, clear and compact
+        self.assertTrue(hooks["PostToolUseFailure"][0]["hooks"][0]["command"].endswith(" failed"))
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
 class TestMonitorIsRedacted(Base):
     """Claude Code's Monitor events skip PostToolUse, so the command's own output is filtered."""
 

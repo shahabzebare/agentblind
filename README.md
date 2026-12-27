@@ -547,8 +547,14 @@ agentblind screen-test shot.png              # test the screen guard on a screen
   The fingerprint key is in the same file, so anyone who can read it could test guesses
   offline. That is harmless for random API keys but not for short, guessable passwords.
 - **Failing commands.** Claude Code sends a failed command's output through a hook event
-  that can't rewrite it. So while secrets are stored, AgentBlind runs each Bash command
-  with an exit trap: it always exits 0, and a failure ends with `[exit code N]` on stderr.
+  that can't rewrite it. So while secrets are stored, a failing Bash command exits 0 and
+  ends with `[exit code N]` on stderr. AgentBlind sets this up when a session starts and
+  leaves each command as Claude wrote it, so your permission rules and "don't ask again"
+  work as usual. **If Claude Code was open while you installed or updated AgentBlind,
+  restart it**: until then AgentBlind has to change each command, and Claude Code asks about
+  every one. The same happens if another hook or your `CLAUDE_ENV_FILE` sets a shell `trap`.
+  A command that kills its own shell, or replaces it with `exec` or its own exit trap, and
+  then fails is not covered.
   Turn this off with `AGENTBLIND_SAFE_EXIT=off` (failed output is then not redacted).
   PowerShell commands and other MCP servers' error results are not covered yet.
 - **Monitor.** Claude Code gives what a command watched with its Monitor tool prints straight
@@ -676,7 +682,7 @@ sees and how to delete it all.
 | `AGENTBLIND_PROMPT_GUARD=off` | Disable the chat-message key catcher (in Antigravity, also the conversation lock) |
 | `AGENTBLIND_PRE_GUARD=off` | Disable the read guard (blocking `cat .env`, `printenv`, ...) |
 | `AGENTBLIND_PYTHON` | The Python the hooks run with, if the usual search picks the wrong one (`none` makes them use uv) |
-| `AGENTBLIND_SAFE_EXIT=off` | Don't wrap Bash commands with the exit trap (failed commands' output is then not redacted) |
+| `AGENTBLIND_SAFE_EXIT=off` | Don't make failing Bash commands exit 0 (failed commands' output is then not redacted). Restart Claude Code after changing it |
 | `AGENTBLIND_SCREEN_GUARD` | `recent` (default: after a paste or copy), `always` (every screenshot, all secrets) or `off` |
 | `AGENTBLIND_SCREEN_WINDOW_MIN` | How long the guard stays on after a paste or copy. Default `60` |
 | `AGENTBLIND_SCREEN_STRICT=off` | Only cover lines that match a stored secret, not unreadable or random-looking text |
@@ -740,7 +746,7 @@ no `pyproject.toml` in the repo on purpose: uv would treat the plugin folder as 
 when the hooks run `guard.py`, so the script writes one at build time.
 
 Publishing a GitHub release whose tag matches the version in `plugin.json` (for example
-`v0.9.3`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
+`v0.9.4`) attaches `agentblind.mcpb` to it, publishes the package to PyPI and updates the
 MCP Registry entry. [docs/PUBLISHING.md](docs/PUBLISHING.md) has the one-time setup and the
 release checklist.
 
