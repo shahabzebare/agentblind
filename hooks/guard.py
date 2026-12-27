@@ -4,10 +4,13 @@
 Claude Code (hooks/hooks.json):
   guard.py session SessionStart: make failing Bash commands exit 0 for this session, so
                    their output goes through `post` too
-  guard.py pre     PreToolUse:  block commands/reads that would print secret material
-  guard.py post    PostToolUse: redact any stored secret that shows up in tool output
+  guard.py pre     PreToolUse:  block commands/reads that would print secret material, or any
+                   .env file, and writes that would replace one
+  guard.py post    PostToolUse: redact any stored secret that shows up in tool output, and
+                   values in lines that a search or git took from a .env file
   guard.py failed  PostToolUseFailure: notice when `session` didn't work, so `pre` steps in
-  guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message
+  guard.py prompt  UserPromptSubmit: catch keys pasted into the chat, store them, block the message;
+                   also block a message that attaches a .env file with @
   guard.py stream  not a hook: a line filter that `pre` puts behind a Monitor command, whose
                    events reach Claude without passing any hook that could redact them
 
@@ -53,6 +56,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 import agentblind_common as bk  # noqa: E402
+import agentblind_shell as shell  # noqa: E402
 
 SERVER = ROOT / "server" / "agentblind.py"
 
@@ -60,6 +64,22 @@ ALTERNATIVES = (
     "Use the AgentBlind tools instead: view_masked(path) to inspect a file with secrets hidden, "
     "run_with_secrets to run a command with secrets injected, write_env / inject_template to "
     "change config. If the user wants to see a value, they can open it themselves."
+)
+
+# For .env files AgentBlind didn't write.
+ENV_FILE = "{} is a .env file, and those usually hold secrets."
+ENV_ALTERNATIVES = (
+    "Use the AgentBlind tools instead: view_masked(path) shows the file's variable names with the values "
+    "hidden, and write_env adds or changes a line (plain={...} for values that aren't secret). To use the "
+    "values in a command, load the file without printing it: set -a; . ./.env; set +a; COMMAND. "
+    "If the user wants to see a value, they can open the file themselves."
+)
+
+ENV_OVERWRITE = ("{} already exists, and writing it would replace every line, including values you "
+                 "haven't seen.")
+ENV_OVERWRITE_INSTEAD = (
+    "Use AgentBlind's write_env to add or change lines and keep the rest (plain={...} for values that "
+    "aren't secret). If the user really wants a new file, move the old one aside first: mv .env .env.old"
 )
 
 READERS = re.compile(
@@ -122,28 +142,28 @@ def emit(obj) -> int:
     return 0
 
 
-def deny(reason: str, client: str = "claude") -> int:
+def deny(reason: str, client: str = "claude", instead: str = ALTERNATIVES) -> int:
     if client == "cursor":
         return emit({
             "permission": "deny",
             "user_message": f"AgentBlind blocked this: {reason}",
-            "agent_message": f"AgentBlind blocked this: {reason} {ALTERNATIVES}",
+            "agent_message": f"AgentBlind blocked this: {reason} {instead}",
         })
     if client == "antigravity":
         # Antigravity parses hook output strictly: only documented keys.
-        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
+        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {instead}"})
     if client == "gemini":
-        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
+        return emit({"decision": "deny", "reason": f"AgentBlind blocked this: {reason} {instead}"})
     if client == "devin":
-        return devin_block(f"AgentBlind blocked this: {reason} {ALTERNATIVES}")
+        return devin_block(f"AgentBlind blocked this: {reason} {instead}")
     if client == "opencode":
-        return emit({"deny": f"AgentBlind blocked this: {reason} {ALTERNATIVES}"})
+        return emit({"deny": f"AgentBlind blocked this: {reason} {instead}"})
     # Copilot and Codex read Claude Code's PreToolUse output format.
     return emit({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": f"AgentBlind blocked this: {reason} {ALTERNATIVES}",
+            "permissionDecisionReason": f"AgentBlind blocked this: {reason} {instead}",
         }
     })
 
@@ -201,9 +221,25 @@ def check_command(cmd: str, cwd: str, data: dict, protected: set):
             return f"it would print the secret variable {var}."
     if READERS.search(cmd):
         for t in tokens(cmd):
+            if bk.is_env_name(re.split(r"[/\\]", t)[-1]):
+                continue  # env_file_reason() looks at what the command does with it
             if bk.matches_protected(t, cwd, protected):
                 return f"{t} holds AgentBlind secrets and this command would read it."
     return None
+
+
+def env_counts(protected: set):
+    """Which files the .env check covers: those AgentBlind wrote and, unless the user turned
+    that off, every file with such a name."""
+    on = bk.env_guard_on()
+    return lambda path: (on and bk.is_env_path(path)) or bk.norm(path) in protected
+
+
+def env_reason(name: str, cwd: str, protected: set) -> tuple:
+    """deny()'s reason and advice for a .env file."""
+    if bk.matches_protected(name, cwd, protected):
+        return f"{name} holds AgentBlind secrets.", ALTERNATIVES
+    return ENV_FILE.format(name), ENV_ALTERNATIVES
 
 
 # A Bash command that exits non-zero fires PostToolUseFailure, whose output a hook can't
@@ -342,7 +378,8 @@ def pre(event: dict, client: str = "claude") -> int:
     if off("AGENTBLIND_PRE_GUARD"):
         return allow(client)
     data = bk.load_index()
-    if not data["secrets"] and not data["files"]:
+    in_use = bool(data["secrets"] or data["files"])
+    if not in_use and not bk.env_guard_on():
         return allow(client)
     if client == "cursor":  # beforeShellExecution: {"command", "cwd"}
         tool, ti = "Bash", {"command": event.get("command") or ""}
@@ -354,17 +391,37 @@ def pre(event: dict, client: str = "claude") -> int:
         tool, ti = event.get("tool_name", ""), event.get("tool_input") or {}
     cwd = event_cwd(event)
     protected = bk.protected_paths(data)
+    covered = env_counts(protected)
     if tool in ("Read", "NotebookRead", "Grep", "Glob"):
         targets = ti.get("paths") or [  # "path" is Copilot's name for it, and Grep's
             ti.get("file_path") or ti.get("notebook_path") or (ti.get("path") if tool != "Glob" else "")]
         targets = [targets] if isinstance(targets, str) else targets
+        targets = [t for t in targets if isinstance(t, str)]
         for target in targets:
             if target and bk.norm(bk.resolve(target, cwd)) in protected:
                 return deny(f"{target} holds AgentBlind secrets.", client)
+            if target and covered(bk.resolve(target, cwd)):
+                return deny(ENV_FILE.format(target), client, ENV_ALTERNATIVES)
+        if bk.env_guard_on() and tool != "Glob":
+            globs = ti.get("globs") or [ti.get("glob")]
+            for pattern in [globs] if isinstance(globs, str) else globs:
+                if shell.include_hits(pattern):
+                    return deny(ENV_FILE.format(pattern), client, ENV_ALTERNATIVES)
+    elif tool == "Write":
+        for target in ti.get("paths") or [ti.get("file_path") or ti.get("path")]:
+            path = bk.resolve(target, cwd) if isinstance(target, str) and target else ""
+            if path and bk.is_env_path(path) and covered(path) and os.path.isfile(path) and os.path.getsize(path):
+                return deny(ENV_OVERWRITE.format(target), client, ENV_OVERWRITE_INSTEAD)
     elif tool in ("Bash", "PowerShell", "Monitor"):
-        reason = check_command(ti.get("command") or "", cwd, data, protected)
-        if reason:
-            return deny(reason, client)
+        cmd = ti.get("command") or ""
+        if in_use or shell.loads_env_file(cmd):
+            reason = check_command(cmd, cwd, data, protected)
+            if reason:
+                return deny(reason, client)
+        name = shell.prints_env_file(cmd, cwd, covered, tool == "PowerShell")
+        if name:
+            reason, instead = env_reason(name, cwd, protected)
+            return deny(reason, client, instead)
         if data["secrets"]:
             trapped = client == "claude" and tool != "PowerShell" and session_trap_ready(event)
             if tool == "Monitor":
@@ -395,7 +452,8 @@ def antigravity_tool(event: dict):
         cmd = args.get("CommandLine") or args.get("command") or ""
         return "Bash", {"command": cmd if isinstance(cmd, str) else ""}
     paths = [args[k] for k in AG_PATH_ARGS if isinstance(args.get(k), str) and args[k]]
-    return ("Read", {"paths": paths}) if paths else (name, {})
+    globs = args.get("Includes") or args.get("includes") or []
+    return ("Read", {"paths": paths, "globs": globs}) if paths or globs else (name, {})
 
 
 # Shell tools of the clients whose events other_tool() maps, and the arguments that hold a
@@ -403,8 +461,8 @@ def antigravity_tool(event: dict):
 OTHER_SHELLS = {"gemini": {"run_shell_command"}, "devin": {"exec", "bash", "shell"},
                 "opencode": {"bash", "shell"}}
 OTHER_PATH_ARGS = ("file_path", "filePath", "path", "notebook_path", "absolute_path")
-# These write a file and answer with a status, or list names: nothing to protect.
-OTHER_SAFE_TOOLS = {"write", "write_file", "glob", "list", "list_directory", "ls"}
+# These list names: nothing to protect.
+OTHER_SAFE_TOOLS = {"glob", "list", "list_directory", "ls"}
 
 
 def other_tool(event: dict, client: str):
@@ -417,13 +475,18 @@ def other_tool(event: dict, client: str):
     if name in OTHER_SHELLS[client]:
         cmd = args.get("command") or args.get("cmd") or ""
         return "Bash", {"command": cmd if isinstance(cmd, str) else " ".join(map(str, cmd))}
+    if name in ("write", "write_file"):
+        return "Write", {"paths": [args[k] for k in OTHER_PATH_ARGS if isinstance(args.get(k), str)]}
     if name in OTHER_SAFE_TOOLS or name.startswith(("mcp_", "agentblind")):
         return name, {}
     paths = [args[k] for k in OTHER_PATH_ARGS if isinstance(args.get(k), str) and args[k]]
     many = args.get("include") or args.get("paths")  # Gemini's read_many_files
     if isinstance(many, list):
         paths += [p for p in many if isinstance(p, str)]
-    return ("Read", {"paths": paths}) if paths else (name, {})
+    globs = [g for g in (args.get("include"), args.get("glob"), args.get("include_pattern")) if isinstance(g, str)]
+    if isinstance(many, list):
+        globs += [p for p in many if isinstance(p, str)]
+    return ("Read", {"paths": paths, "globs": globs}) if paths or globs else (name, {})
 
 
 def read(event: dict) -> int:
@@ -433,11 +496,13 @@ def read(event: dict) -> int:
     if off("AGENTBLIND_PRE_GUARD"):
         return allow("cursor")
     data = bk.load_index()
-    if not data["secrets"] and not data["files"]:
-        return allow("cursor")
     target = event.get("file_path") or ""
-    if target and bk.norm(bk.resolve(target, event_cwd(event))) in bk.protected_paths(data):
-        return deny(f"{target} holds AgentBlind secrets.", "cursor")
+    if target:
+        path = bk.resolve(target, event_cwd(event))
+        if bk.norm(path) in bk.protected_paths(data):
+            return deny(f"{target} holds AgentBlind secrets.", "cursor")
+        if bk.env_guard_on() and bk.is_env_path(path):
+            return deny(ENV_FILE.format(target), "cursor", ENV_ALTERNATIVES)
     content = event.get("content")
     if isinstance(content, str) and data["secrets"] and len(content) <= MAX_REDACT:
         _, found = bk.redact(content, data)
@@ -507,18 +572,22 @@ TOO_LARGE = ("[AgentBlind hid this {n}-character output: it is too large to chec
 
 
 def redact_response(resp, data: dict):
-    """Fingerprint-redact every string in a tool result. Returns (new result, notes)."""
-    hits = set()
+    """Fingerprint-redact every string in a tool result, and hide the values in lines that a
+    search or git took from a .env file. Returns (new result, notes)."""
+    hits, env_lines, stored = set(), [], bool(data["secrets"])
 
     def walk(x):
         if is_image_block(x):
             return x  # images are handled by the screen guard
         if isinstance(x, str):
-            if len(x) > MAX_REDACT:
+            if stored and len(x) > MAX_REDACT:
                 hits.add("(output too large to check)")
                 return TOO_LARGE.format(n=len(x))
             new, found = bk.redact(x, data)
             hits.update(found)
+            if bk.env_guard_on():
+                new, masked = bk.mask_env_output(new)
+                env_lines.append(masked)
             return new
         if isinstance(x, list):
             return [walk(i) for i in x]
@@ -530,6 +599,8 @@ def redact_response(resp, data: dict):
     big = "(output too large to check)" in hits
     hits.discard("(output too large to check)")
     notes = [f"hid the value of {', '.join(sorted(hits))} in this output"] if hits else []
+    if any(env_lines):
+        notes.append("hid values that came from a .env file in this output")
     if big:
         notes.append("hid an output too large to check")
     return new, notes
@@ -592,8 +663,6 @@ def post(event: dict, client: str = "claude") -> int:
     if own_tool(event.get("tool_name", "")):
         return 0
     data = bk.load_index()
-    if not data["secrets"]:
-        return 0
     if client == "copilot":
         resp = (event.get("tool_result") or {}).get("text_result_for_llm")
     elif client == "gemini":
@@ -657,8 +726,6 @@ def texts_of(event: dict) -> list:
 def opencode_post(event: dict) -> int:
     texts = texts_of(event)
     data = bk.load_index()
-    if not data["secrets"]:
-        return emit({})
     new, notes = redact_response(texts, data)
     return emit({"texts": new} if notes else {})
 
@@ -667,8 +734,6 @@ def cursor_post(event: dict) -> int:
     """Cursor postToolUse. Cursor can replace only an MCP tool's output; for other tools
     the model has the output already, so tell it not to repeat the value."""
     data = bk.load_index()
-    if not data["secrets"]:
-        return emit({})
     raw = event.get("tool_output")
     if raw is None:
         return emit({})
@@ -696,7 +761,7 @@ def antigravity_post(event: dict) -> int:
     commands); overwriteResult replaces it. Every tool, MCP tools included."""
     data = bk.load_index()
     result = event.get("result")
-    if not data["secrets"] or not isinstance(result, str) or not result:
+    if not isinstance(result, str) or not result:
         return emit({})
     new, notes = redact_response(result, data)
     if not notes:
@@ -708,19 +773,6 @@ def antigravity_post(event: dict) -> int:
 ASSIGN = re.compile(
     r"\b([A-Z][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|PWD))\s*[=:]\s*[\"']?([^\s\"'`]{8,})"
 )
-PATTERNS = [
-    ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----")),
-    ("ANTHROPIC_API_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
-    ("OPENAI_API_KEY", re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}")),
-    ("GITHUB_TOKEN", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
-    ("STRIPE_SECRET_KEY", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
-    ("SLACK_TOKEN", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
-    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])")),
-    ("AWS_ACCESS_KEY_ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("HF_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{30,}")),
-    ("GROQ_API_KEY", re.compile(r"\bgsk_[A-Za-z0-9]{40,}")),
-    ("XAI_API_KEY", re.compile(r"\bxai-[A-Za-z0-9]{40,}")),
-]
 _NOT_A_VALUE = re.compile(r"[(){}\[\]$%<>]|x{4,}|\*{3,}|\.{3,}|^(?:os\.|env\b|process\.|getenv|your|example|changeme)", re.I)
 
 
@@ -741,7 +793,7 @@ def find_secrets(text: str) -> list:
         if plausible_assignment(value) and free(m.start(2), m.end(2)):
             spans.append((m.start(2), m.end(2)))
             found.append((m.group(1), value))
-    for name, rx in PATTERNS:
+    for name, rx in bk.PATTERNS:
         for m in rx.finditer(text):
             if free(m.start(), m.end()) and len(set(m.group(0))) >= 8 and not re.search(r"x{6,}", m.group(0), re.I):
                 spans.append((m.start(), m.end()))
@@ -790,6 +842,9 @@ def prompt(event: dict, client: str = "claude") -> int:
         text = event.get("prompt") or ""
     found = find_secrets(text if isinstance(text, str) else "")
     if not found:
+        attached = attached_env_file(text, event_cwd(event)) if client == "claude" else None
+        if attached:
+            return stop_prompt(ATTACHED.format(name=attached), client)
         return pass_prompt(client)
     if client == "antigravity":
         # The message is already in the conversation, so every later model call would
@@ -801,6 +856,24 @@ def prompt(event: dict, client: str = "claude") -> int:
     except Exception as exc:  # still block: the message holds a secret
         err = exc.__class__.__name__
         return block_prompt([], [(name, err) for name, _ in dict(found).items()], client=client)
+
+
+ATTACHED = ("AgentBlind stopped this message because @{name} would put the whole file, with any secrets in "
+            "it, into the chat. It was NOT sent to Claude. Send it again with the file's name but without "
+            "the @: Claude can then look at the file with its values hidden.")
+
+
+def attached_env_file(text, cwd: str):
+    """The .env file that Claude Code would attach to this message because of an @ mention, or
+    None. An attachment passes no other hook."""
+    if not isinstance(text, str) or not bk.env_guard_on():
+        return None
+    for quoted, plain in re.findall(r"(?:^|(?<=\s))@(?:\"([^\"\n]+)\"|([^\s\"]+))", text):
+        name = quoted or plain
+        for path in (name, name.split("#")[0], name.split("#")[0].rstrip(".,;:!?)")):
+            if path and bk.is_env_path(bk.resolve(path, cwd)) and os.path.isfile(bk.resolve(path, cwd)):
+                return path
+    return None
 
 
 def pass_prompt(client: str) -> int:

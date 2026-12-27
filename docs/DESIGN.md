@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-27, v0.9.4. Author: Shahab Zebari.
+Status as of 2026-12-27, v0.10.0. Author: Shahab Zebari.
 
 ## Problem
 
@@ -37,9 +37,10 @@ only ever handling a secret's **name**.
 | `PRIVACY.md` | The privacy policy, linked from the README, `docs/pypi.md` and the Codex manifest. Update it when AgentBlind stores something new or uses the network in a new way | — |
 | `glama.json` | Names the GitHub maintainer so the Glama listing can be claimed | — |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
+| `lib/agentblind_shell.py` | Splits a shell command into its simple commands and says whether one of them prints a `.env` file | stdlib only |
 | `hooks/guard.py` | `session` / `pre` / `post` / `failed` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt`; the same three for `gemini-*`, `devin-*` and `opencode-*`. GitHub Copilot uses the plain modes and is recognised by its event | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
-| `hooks/hooks.json` | SessionStart, UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep, Monitor), PostToolUse (all tools), PostToolUseFailure (Bash) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
+| `hooks/hooks.json` | SessionStart, UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep, Write, Monitor), PostToolUse (all tools), PostToolUseFailure (Bash) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
 | `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
 | `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json` | Antigravity plugin. `.antigravity-plugin/` wins over a root `plugin.json`; without either, `agy plugin install` converts the Claude Code plugin, which drops the server (declared inline in `plugin.json`) and the prompt guard, and keeps Claude-format hooks that can't read Antigravity's events. Antigravity reads `mcp_config.json`, `hooks.json` and `skills/` only from the plugin root (it ignores `hooks/hooks.json` and `commands/`). The MCP entry runs `sh ${PLUGIN_ROOT}/server/run-server serve` with `cwd: ${PLUGIN_ROOT}` (the variable is expanded in `args`, `cwd` and `env`, not in `command`). Hooks run via `sh -c` in the plugin folder, so they call `sh ./hooks/run-guard.sh antigravity-*` | — |
@@ -77,7 +78,7 @@ non-secret lines so the agent never edits the file), `inject_template`
 (`{{agentblind:NAME}}`, optional JSON escaping; always to a separate output file:
 `X.agentblind` goes to `X`, otherwise `output_path` is required), `run_with_secrets`
 (env vars and/or a stdin secret, output redacted, stdin closed otherwise), `view_masked`
-(redacts the whole file before truncating),
+(redacts the whole file before truncating; in a `.env` file it hides every value it can't tell is harmless),
 `copy_secret` (auto-clear), `paste_secret` (clipboard + Cmd/Ctrl+V, clipboard restored),
 `delete_secret`.
 
@@ -106,6 +107,20 @@ Idempotent ignores the `last_used` date, which every use updates.
 - **prompt:** catches keys pasted into the chat (provider patterns plus `NAME=value`
   assignments), stores them via the CLI, blocks the message with `suppressOriginalPrompt`,
   and tells the user the stored name. Opt out with `AGENTBLIND_PROMPT_GUARD=off`.
+  In Claude Code it also stops a message that attaches an existing `.env` file with `@`, because an
+  attachment passes no other hook.
+- **`.env` files, in `pre` and `post`** (v0.10.0): `is_env_name()` decides by file name, looking
+  through symlinks: `.env`, `.env.*`, `*.env`, `.envrc`, `.dev.vars`, but not names with `example`,
+  `sample`, `template`, `tmpl`, `tpl`, `dist`, `schema` or `agentblind` in them. It works with an empty store.
+  File readers and searches aimed at such a file are denied. For shell commands,
+  `prints_env_file()` looks at what each simple command does with the file: readers (`cat`, `grep`,
+  `awk`, `git show`, `< .env`, inline Python or Node that opens it, through `sudo`, `docker exec`,
+  `ssh`, `xargs`, `find -exec`, loops and variables) are denied; loading (`source`, `--env-file`,
+  `export $(cat .env | xargs)`), `grep -q`, `sed -i`, appending, `ls`, `rm` and copies that keep a
+  protected name or go to `/dev/null` are not. A command that loads the file also gets the checks for printing the environment.
+  A file writer aimed at an existing, non-empty `.env` is denied (it can't have read what it would
+  replace). `post` hides values in lines that grep, rg, the agents' search tools or a git diff took from
+  such a file (`mask_env_output()`). `AGENTBLIND_ENV_GUARD=off` leaves only the files AgentBlind wrote.
 - **session** (SessionStart): appends an EXIT trap to the session's `CLAUDE_ENV_FILE`, which
   Claude Code runs before each Bash command in the same shell. While secrets are stored, the
   trap makes a failing command exit 0 and print `[exit code N]` on stderr, so its output goes
@@ -375,7 +390,38 @@ Idempotent ignores the `last_used` date, which every use updates.
   would make them cheap to brute-force from `index.json` and would cause false matches in
   ordinary output. The server holds the real values, so it can match them exactly.
 
+- **`.env` files AgentBlind didn't write (v0.10.0).** Until 0.9.4 the read guard knew only the files
+  AgentBlind wrote, and did nothing with an empty store, so `cat .env` in a project that already had
+  one printed every key, in every agent. A user reported it and suggested blocking by name.
+  - By name, not by content: hooks must stay fast, and never need to open the file.
+  - What the command does, not that it mentions the file: the older check denies any command with a
+    reader's name and the file in it, which would now hit everyone's `source .env`,
+    `cp .env.example .env` and `grep .env .gitignore`. The new check applies to `.env` files AgentBlind
+    wrote as well, so those can now be loaded too; other files it wrote keep the older check.
+  - `view_masked` had to change first. It hid values whose variable name looked secret, so
+    `MAILCHIMP=...`, a commented-out key and the later lines of a private key were shown. In a `.env`
+    file it now hides everything except values known to be harmless.
+  - `write_env` replaced only the first line of a quoted value with line breaks. It now replaces all of it.
+  - Folder searches run and are masked, rather than denied: agents search all the time, and denying
+    would only teach users to turn the guard off.
+  - Not chosen: importing every value into the keychain (AgentBlind would hold secrets nobody asked it
+    to store), an allow list of file names (`view_masked` shows the harmless values), turning on the
+    exit trap with an empty store (it changes how failing commands look, for everyone).
+
 ## Tested (Linux sandbox, Xvfb)
+
+v0.10.0: 151 tests. The new ones run about 200 shell commands through the check, and each agent's
+file, search and output events with a `.env` AgentBlind never saw. By hand, real CLIs ran against a fake
+model server with an empty store and a `.env` with two dummy keys, and their requests were searched for them:
+
+- Claude Code 2.1.358: `cat`, Read, Grep, a folder `grep`, `git diff --cached`, Edit, Write and an `@.env`
+  mention sent no value, with an empty store and with another secret stored. The one exception is a
+  known limit: with an empty store, a folder `grep` in a command that then failed sent the matching line
+  (with a secret stored, it was masked). Without AgentBlind, and
+  with v0.9.4, the same steps sent both keys. With only `npm test` allowed, the steps that ran, asked
+  or were refused were the same as without AgentBlind, apart from the `.env` ones it blocks.
+- GitHub Copilot CLI 1.0.129 and OpenCode 1.19.6: shell, file view, search, edit and overwrite sent no value.
+- Codex, Cursor, Antigravity, Gemini CLI and Devin: only with events of their shape, in the tests.
 
 v0.9.4: 133 tests, adding the session trap (bash and zsh). By hand, Claude Code 2.1.358 ran against
 a fake model server with a dummy secret stored, and its requests were searched for the value:
@@ -528,7 +574,11 @@ Windows, and in auto mode with the real classifier.
 A deliberately adversarial agent can bypass the pattern guards. Failed PowerShell commands
 and error results from other MCP servers still skip redaction (`PostToolUseFailure` can't
 rewrite output). So does a failing Bash command that kills its own shell, or replaces it with
-`exec` or its own EXIT trap. Monitor's WebSocket watches aren't redacted. Values under 8 characters are not redacted by the hooks. If the agent
+`exec` or its own EXIT trap. Monitor's WebSocket watches aren't redacted. Values under 8 characters are not redacted by the hooks.
+The `.env` check is a list of the usual ways to print a file: a script, a file name built at run time or a
+copy made by another program gets past it, and a value from a `.env` file that was never stored isn't
+recognised when a program prints it. With an empty store there is no exit trap, so a folder search that
+exits non-zero in Claude Code shows its `.env` lines unmasked. If the agent
 wrote or read a file earlier in a session and a secret is later put into that same file,
 Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records
