@@ -1,6 +1,6 @@
 # AgentBlind: design notes
 
-Status as of 2026-12-27, v0.9.3. Author: Shahab Zebari.
+Status as of 2026-12-27, v0.9.4. Author: Shahab Zebari.
 
 ## Problem
 
@@ -37,9 +37,9 @@ only ever handling a secret's **name**.
 | `PRIVACY.md` | The privacy policy, linked from the README, `docs/pypi.md` and the Codex manifest. Update it when AgentBlind stores something new or uses the network in a new way | — |
 | `glama.json` | Names the GitHub maintainer so the Glama listing can be claimed | — |
 | `lib/agentblind_common.py` | Index, fingerprints, fingerprint redaction, masking, path helpers | stdlib only |
-| `hooks/guard.py` | `pre` / `post` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt`; the same three for `gemini-*`, `devin-*` and `opencode-*`. GitHub Copilot uses the plain modes and is recognised by its event | stdlib only (fast: ~60 ms) |
+| `hooks/guard.py` | `session` / `pre` / `post` / `failed` / `prompt` hooks for Claude Code; `codex-pre` / `codex-post` / `codex-prompt`; `cursor-shell` / `cursor-read` / `cursor-post` / `cursor-prompt`; `antigravity-pre` / `antigravity-post` / `antigravity-prompt`; the same three for `gemini-*`, `devin-*` and `opencode-*`. GitHub Copilot uses the plain modes and is recognised by its event | stdlib only (fast: ~60 ms) |
 | `hooks/screen_guard.py` | OCR screenshot redaction | uv script: `rapidocr-onnxruntime`, `pillow`, `rapidfuzz`, `keyring` (~500 MB once) |
-| `hooks/hooks.json` | UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep, Monitor), PostToolUse (all tools) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
+| `hooks/hooks.json` | SessionStart, UserPromptSubmit, PreToolUse (Bash, PowerShell, Read, NotebookRead, Grep, Monitor), PostToolUse (all tools), PostToolUseFailure (Bash) | shell form, `sh run-guard.sh MODE`; prompt and pre use `onFailure: "block"` (Claude Code ≥ 2.1.295) |
 | `hooks/run-guard.sh` | Finds Python 3.8+ (PATH, Homebrew, `/usr/bin` unless it's the macOS CLT stub, Windows `py -3`) or uv (PATH, `~/.local/bin`, `~/.cargo/bin`, Homebrew) and execs `guard.py` | POSIX `sh` (Git Bash on Windows) |
 | `.codex-plugin/plugin.json`, `codex/mcp.json`, `codex/hooks.json` | Codex plugin: Codex prefers `.codex-plugin/` over `.claude-plugin/`, and finds the marketplace in `.claude-plugin/marketplace.json`. The MCP entry runs `sh server/run-server serve` with `cwd: "./"` (Codex resolves `cwd` against the plugin root). Hooks call `run-guard.sh codex-*` through `$PLUGIN_ROOT` | — |
 | `.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json` | Antigravity plugin. `.antigravity-plugin/` wins over a root `plugin.json`; without either, `agy plugin install` converts the Claude Code plugin, which drops the server (declared inline in `plugin.json`) and the prompt guard, and keeps Claude-format hooks that can't read Antigravity's events. Antigravity reads `mcp_config.json`, `hooks.json` and `skills/` only from the plugin root (it ignores `hooks/hooks.json` and `commands/`). The MCP entry runs `sh ${PLUGIN_ROOT}/server/run-server serve` with `cwd: ${PLUGIN_ROOT}` (the variable is expanded in `args`, `cwd` and `env`, not in `command`). Hooks run via `sh -c` in the plugin folder, so they call `sh ./hooks/run-guard.sh antigravity-*` | — |
@@ -106,12 +106,23 @@ Idempotent ignores the `last_used` date, which every use updates.
 - **prompt:** catches keys pasted into the chat (provider patterns plus `NAME=value`
   assignments), stores them via the CLI, blocks the message with `suppressOriginalPrompt`,
   and tells the user the stored name. Opt out with `AGENTBLIND_PROMPT_GUARD=off`.
+- **session** (SessionStart): appends an EXIT trap to the session's `CLAUDE_ENV_FILE`, which
+  Claude Code runs before each Bash command in the same shell. While secrets are stored, the
+  trap makes a failing command exit 0 and print `[exit code N]` on stderr, so its output goes
+  through **post** (`AGENTBLIND_SAFE_EXIT=off` to disable). It checks `index.json` when the
+  command ends, so a secret stored mid-session counts, and an index it can't read counts as
+  holding secrets. The file's path is kept in `~/.agentblind/sessions/SESSION_ID` for **pre**.
 - **pre:** denies reads of protected files (including a bare name after `cd`, and globs),
   clipboard reads, keychain reads, env dumps, and printing managed or secret-looking
-  variables (`*_KEY|TOKEN|SECRET|PASSWORD`). While secrets are stored, it rewrites every
-  allowed Bash command (`updatedInput`) to start with an EXIT trap that makes it exit 0 and
-  print `[exit code N]` on stderr when it failed (`AGENTBLIND_SAFE_EXIT=off` to disable).
+  variables (`*_KEY|TOKEN|SECRET|PASSWORD`). While secrets are stored, it checks for every Bash
+  command that the session trap is in place and that no other script in that folder sets a
+  trap. If so, it leaves the command alone. If not (a session older than the install, or no
+  environment file), it rewrites the command (`updatedInput`) to start with the trap, which
+  is as safe but makes Claude Code ask. It never answers `allow`.
   It also rewrites a Monitor command to pipe its output through **stream**.
+- **failed** (PostToolUseFailure, Bash): can't change the output. With the session trap in
+  place, an ordinary failing command never gets here, so if one does, the trap isn't working:
+  it drops the session's record, and **pre** rewrites commands from then on.
 - **stream:** not a hook but a line filter (`run-guard.sh stream`). Claude Code delivers
   Monitor events as notifications, and `PostToolUse` sees only "started", so the output has
   to be redacted at the source. It flushes each line, holds text back only while it may be
@@ -203,6 +214,18 @@ Idempotent ignores the `last_used` date, which every use updates.
   unredacted. Making every command exit 0 sends all output through `PostToolUse`. Plugin
   hooks may change Bash input without auto mode's "changed after review" denial. Cost: Claude
   sees `[exit code N]` instead of a failed call, and a failed command's `cd` now carries over.
+- **Exit trap in the session environment, not in the command (v0.9.4):** Claude Code checks
+  permission rules against the input a hook returns, and it can't check a command that holds
+  `trap`. So with one secret stored, every Bash command asked for permission (or was refused
+  with `-p`), even `ls` and commands the user had allowed. As of Claude Code 2.1.358 a plugin
+  hook still can't rewrite failed output (only `PostToolUse` hooks from managed settings run
+  after failed calls). `CLAUDE_ENV_FILE` is the documented way for a SessionStart hook to run
+  shell code before each command, and it leaves the command as Claude wrote it.
+  Not chosen: answering `permissionDecision: "allow"` for the rewritten command (it would
+  approve commands the user never allowed), guessing which commands could print a secret (any
+  script can), or leaving failed output unredacted. Cost: Claude Code passes `CLAUDE_ENV_FILE`
+  variables to its PowerShell tool only when every line in it is a plain assignment, so with
+  AgentBlind PowerShell commands don't get variables other hooks put there.
 - **Hook launcher (v0.3.1):** v0.3.0 ran the hooks as `uv run` in exec form with
   `onFailure: "block"`. A Claude Code that couldn't find `uv` (common when started from
   the macOS Dock) then blocked every prompt and locked the user out. `guard.py` is
@@ -354,6 +377,18 @@ Idempotent ignores the `last_used` date, which every use updates.
 
 ## Tested (Linux sandbox, Xvfb)
 
+v0.9.4: 133 tests, adding the session trap (bash and zsh). By hand, Claude Code 2.1.358 ran against
+a fake model server with a dummy secret stored, and its requests were searched for the value:
+
+- `ls`, an allowed `npm test`, `touch`, `rm`, `curl`, `exit 4` and `trap` got the same answer
+  (run, ask or refuse) as without AgentBlind, with bash and with zsh. v0.9.3 refused even `ls`.
+- Output of failing commands was redacted: plain, `set -e`, syntax errors, a broken `PATH`, in a
+  subagent, after `--continue`, `--fork-session` and `/clear`, with the
+  sandbox setting on, and for a secret stored in the middle of a session.
+- With a second hook that removed the trap, the next failure brought the rewriting back.
+- Monitor still reported a failed command's exit code.
+- GitHub Copilot CLI 1.0.129, which loads the same hooks, behaved as before.
+
 v0.9.3: 121 tests. The 12 new ones start the MCP server and call all 9 tools over stdio
 as an agent does, search every reply and the server's stderr for the stored values, compare the
 tool hints with the table above, and check the behaviour behind them (read-only tools change no
@@ -451,9 +486,7 @@ No test needs a display, so there is no Xvfb: the dialog, clipboard and paste to
 stand-in programs, and the real ones and the screen guard are still tested by hand (see v0.2.0
 below).
 
-Not yet run in a live Claude Code session: the exit trap
-(check it doesn't add permission prompts for allow-listed commands), `onFailure`, and
-what the changed-file note shows.
+Not yet run in a live Claude Code session: `onFailure`, and what the changed-file note shows.
 
 v0.2.0:
 
@@ -487,14 +520,15 @@ Desktop, and that a secret stored in Desktop is usable from Claude Code and back
 
 macOS and Windows dialogs, keychain prompts and paste keystrokes. A live Claude Code
 session, including whether `updatedToolOutput` replaces computer-use screenshot images.
-Windows PowerShell credential-prompt edge cases. Whether the v0.3.0 exit trap changes how
-Claude Code's permission rules match allow-listed Bash commands.
+Windows PowerShell credential-prompt edge cases. The session trap on macOS and in Git Bash on
+Windows, and in auto mode with the real classifier.
 
 ## Known limits
 
 A deliberately adversarial agent can bypass the pattern guards. Failed PowerShell commands
 and error results from other MCP servers still skip redaction (`PostToolUseFailure` can't
-rewrite output). Monitor's WebSocket watches aren't redacted. Values under 8 characters are not redacted by the hooks. If the agent
+rewrite output). So does a failing Bash command that kills its own shell, or replaces it with
+`exec` or its own EXIT trap. Monitor's WebSocket watches aren't redacted. Values under 8 characters are not redacted by the hooks. If the agent
 wrote or read a file earlier in a session and a secret is later put into that same file,
 Claude Code may show the model the change. Per Claude Code's docs,
 blocked prompts may remain in local transcript/history files, and telemetry records

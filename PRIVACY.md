@@ -15,6 +15,7 @@ instead of `~/.agentblind`.
 | Secret values you give it (API keys, tokens, passwords) | Your OS keychain. If there is no usable keychain, or you set `AGENTBLIND_STORE=file`, `~/.agentblind/vault.json`: plain text that only your user account can read |
 | Secret names, descriptions and dates, the paths of files AgentBlind wrote secrets into, the variable names used there, and keyed fingerprints used to recognise a secret in text | `~/.agentblind/index.json`. It never holds a value |
 | In Antigravity only: the ids of conversations a key was pasted into, and that key's name | `~/.agentblind/antigravity-locked.json`. Entries older than 30 days are dropped the next time one is added |
+| In Claude Code only: session ids, and the path of each session's environment file | `~/.agentblind/sessions/`. Files older than 30 days are deleted when a session starts |
 
 AgentBlind also reads, without keeping a copy: files you or the agent point it at, messages and
 tool output its guards check, and screenshots its screen guard checks. The screenshot check runs
@@ -45,7 +46,7 @@ guarantee: see the [security model](README.md#security-model-read-this).
 
 ## Keeping and deleting your data
 
-Your data stays until you delete it, except the Antigravity entries above. Uninstalling AgentBlind leaves your stored secrets in place.
+Your data stays until you delete it, except the Antigravity entries and Claude Code session files above. Uninstalling AgentBlind leaves your stored secrets in place.
 To remove everything:
 
 1. Delete each secret: ask your agent to, or run `agentblind delete NAME`. This removes it from

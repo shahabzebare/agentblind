@@ -128,6 +128,17 @@ def save_index(data: dict) -> None:
     write_private(index_path(), json.dumps(data, indent=2, sort_keys=True))
 
 
+def create_index() -> None:
+    """Write an empty index if there is none. Never touches an existing one."""
+    ensure_home()
+    try:
+        fd = os.open(index_path(), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+        fh.write(json.dumps({"salt": _secrets.token_hex(16), "secrets": {}}, indent=2, sort_keys=True))
+
+
 def record_file(data: dict, path) -> None:
     p = norm(path)
     if p not in data["files"]:
